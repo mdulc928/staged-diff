@@ -111,7 +111,7 @@ py -3 .\staged install-completion --shell powershell
 
 ### Installing the Agent Skill
 
-The `stage` skill teaches your AI harness how to create and manage proposal files outside your working tree. Install it for your editor:
+The `stage` skill teaches your AI harness how to create and manage proposal files outside your working tree. The `unstage` skill does the reverse for review: it splits a change already in your workspace into one reversed session per intent (see [Reviewing a Change Already in Your Workspace](#reviewing-a-change-already-in-your-workspace-unstage)). `install-skill` installs both; pass `--skill stage` or `--skill unstage` for one. Install them for your editor:
 
 ```bash
 # Cursor: install skill, set default review tool, and configure sandbox permissions
@@ -136,20 +136,21 @@ staged install-skill --tool zed
 - `--default`: Sets the selected harness as your default review tool.
 - Codex and Claude Code default to terminal review (`--tool cli`).
 
-| Harness          | Skill Destination                  |
-| ---------------- | ---------------------------------- |
-| Cursor           | `~/.cursor/skills/stage`           |
-| Codex            | `~/.agents/skills/stage`           |
-| Claude Code      | `~/.claude/skills/stage`           |
-| Windsurf/Cascade | `~/.codeium/windsurf/skills/stage` |
-| Antigravity      | `~/.gemini/config/skills/stage`    |
-| Zed              | `~/.agents/skills/stage`           |
+| Harness          | Skill Destinations                                   |
+| ---------------- | ---------------------------------------------------- |
+| Cursor           | `~/.cursor/skills/stage`, `unstage`                  |
+| Codex            | `~/.agents/skills/stage`, `unstage`                  |
+| Claude Code      | `~/.claude/skills/stage`, `unstage`                  |
+| Windsurf/Cascade | `~/.codeium/windsurf/skills/stage`, `unstage`        |
+| Antigravity      | `~/.gemini/config/skills/stage`, `unstage`           |
+| Zed              | `~/.agents/skills/stage`, `unstage`                  |
 
-For VS Code, PyCharm, or custom harnesses, pass `--target-dir` pointing to the exact directory that will contain `SKILL.md`:
+For VS Code, PyCharm, or custom harnesses, pass `--target-dir` pointing to the exact directory that will contain `SKILL.md`. It holds one skill, `/stage` unless `--skill` says otherwise:
 
 ```bash
 # Custom harness or VS Code: install SKILL.md into custom directory
 staged install-skill --tool vscode --target-dir /absolute/path/to/skills/stage
+staged install-skill --tool vscode --skill unstage --target-dir /absolute/path/to/skills/unstage
 ```
 
 ---
@@ -379,11 +380,13 @@ When a tool writes proposals against a git revision rather than your workspace a
 ```bash
 staged use --base main                # Pin the active session's merge baseline to main
 staged use my-conversation --base main  # Bind the session to this shell and pin its base
+staged reset-base                     # Unpin it; baselines come from the workspace again
 ```
 
 - Like [`apply --inverse --keep`](#moving-workspace-changes-into-a-session---inverse), it sets the session's base snapshots to the revision's contents. Files the session touches later, including files written straight into staging, take their baseline from it too.
 - `staged apply` then 3-way merges the session's changes since the revision into the workspace, keeping your edits made since; overlapping edits stop as conflicts.
 - The base is saved with the session, not the shell, and shows as `Base` in `staged`. Run it again to move it.
+- `staged reset-base` removes the pin. Every file the session touches records the current workspace as its baseline again, as in a session created now without a base, so applies stop merging against the revision.
 
 ---
 
@@ -506,6 +509,57 @@ Agents record the intent once, at the start of a session, in the requester's wor
 
 ---
 
+### Reviewing a Change Already in Your Workspace (`/unstage`)
+
+`/stage` keeps a change out of your tree until you approve it. `/unstage` works the other way round, for a change that is already in your workspace, such as a large pull or merge request you have checked out. It splits the change into one **reversed** session per intent, so you can review each flow on its own. Ask the agent:
+
+> Use /unstage to split PR 42 into its separate changes for review.
+
+A reversed session (`staged init -r` / `--reverse`) stages the workspace *without* one intent. Its diffs, line counts and statuses describe that intent: they run from the staged copy (before the intent) to your workspace (with it). A file the intent added shows as `NEW FILE`, and one it deleted as `DELETED`. Git is not required.
+
+The agent:
+
+1. Gets the change as a diff, from the PR/MR, a branch, a patch file or your own edits.
+2. Groups every hunk into intents, such as a schema change, a new flow, a refactor or generated files, and orders them for review.
+3. Creates one reversed session per intent, for example `pr42-1-schema` and `pr42-2-checkout-flow`. Each has an intent, file summaries and a `staged_changes.md` that lists the other sessions and their dependencies.
+4. Runs `staged compose` to check that the sessions split the change cleanly.
+
+Review them like any session:
+
+```bash
+staged --sessions                     # every intent, in review order
+staged use --session pr42-1-schema
+staged tui                            # or: staged diff -v --all --tool cli
+```
+
+In the TUI the staged copy, which is the side before the intent, is on the left. `s` swaps the columns, and `--left staged|workspace` on `tui` and `diff` chooses at start. Comments go on the workspace side by default, so their line numbers match the checked-out change. `o` pulls a reviewed hunk into the session, which clears it from the diff. Applying a reversed session undoes its intent in your workspace, so `staged apply` asks first and `a` in the TUI is labelled `undo`.
+
+#### Checking the split (`staged compose`)
+
+`staged compose [prefix ...]` undoes every reversed session's intent at once and reports:
+
+- `OVERLAP`: two sessions change the same lines.
+- `TWICE`: two sessions make the same change.
+
+Give it the code from before the change to check completeness as well:
+
+- `--base <directory>` takes a directory with the old code.
+- `--base-rev <revision>` takes a git revision.
+
+It then also reports:
+
+- `MISMATCH`: undoing every intent does not give that code.
+- `MISSING`: a changed file no session has.
+
+It exits 1 when there is a problem, and `--json` prints the result.
+
+```bash
+staged compose pr42- --base-rev origin/main
+staged compose pr42- --base ../app-before
+```
+
+---
+
 ## Interactive Terminal Diff TUI
 
 Launch the built-in, zero-dependency interactive terminal diff viewer:
@@ -523,7 +577,7 @@ staged diff --tui             # Alias via diff command
   - `t` shows the files as a folder tree instead, so you can see where each change lives. Folders come before files, a chain of folders that each hold only one folder shares a row (`src/staged/`), and each file starts with its status: `M` modified, `N` new, `D` deleted, `R` renamed or relocated, `✓` applied, `!` missing.
   - Folders and status groups fold. In the file list, Enter on one folds or unfolds it, Left folds (on a file: its folder), and Right unfolds. A folded row shows its file count and the combined `+added -removed` and comment counts. `j`/`k` stop on folder and group rows; `J`/`K` skip them and unfold the folder of the file they open.
   - `B` hides the diff so the file list fills the screen, with each file's summary beside it. Enter on a file, `Tab`, `B`, or a diff key such as `n` brings the diff back.
-- **Diff** (right): a title line (status, path, counts, current hunk), the file summary, then the diff. By default it is side by side, with `Workspace Original` on the left and `Staged Proposal` on the right; `u` switches to unified.
+- **Diff** (right): a title line (status, path, counts, current hunk), the file summary, then the diff. By default it is side by side, with `Workspace Original` on the left and `Staged Proposal` on the right; `u` switches to unified, and `s` swaps the two columns (`staged tui --left staged|workspace` picks at start). A reversed session puts the staged copy, the side before its change, on the left.
   - Changed lines get a tinted background, green for added and red for removed. The words that changed get a stronger tint. A line that was mostly rewritten keeps just the line tint.
   - When a line exists on only one side, the other side shows a shaded blank.
   - Unchanged runs fold into one `⋯ N unchanged lines` row, keeping 3 lines of context around each hunk. Enter or `z` on a fold opens that fold; `z` anywhere else expands every fold in the file, and pressed again folds the unchanged runs back.
@@ -552,6 +606,7 @@ The TUI remembers your view between runs: the tree or status-grouped file list (
 | `Enter` | Open the selected file or fold / unfold the folder (file list), expand a fold, or comment on a selection |
 | Left / Right (file list) | Fold / unfold the folder or group; Left on a file folds its folder |
 | `u` | Side-by-side / unified |
+| `s` | Swap the workspace and staged columns |
 | `z` | Fold all unchanged lines / open every fold in the file; on a fold, open just that one |
 | `v` … `z` | Fold the selected unchanged lines (in a new or deleted file: any selected lines) |
 | `W` | Wrap / truncate long lines |
@@ -571,6 +626,9 @@ The TUI remembers your view between runs: the tree or status-grouped file list (
 | `y` | Copy open comments to the clipboard as an agent prompt |
 | `a` | Apply the hunk at the cursor (in the file list: the whole file); asks first |
 | `A` | Apply the whole current file; asks first |
+| `Ctrl-A` | Apply every pending file at once, like `staged apply --all`; asks first, and one `staged undo` reverts it all |
+| `U` | Unpin the session base, like `staged reset-base`; asks first. The header shows a pinned base. |
+| `Ctrl-C` | Cancel a comment being typed or a pending question; otherwise quit. The terminal is restored on Ctrl-C, hangup and kill signals alike. |
 | `o` | Pull the workspace side of the hunk at the cursor into the session (in the file list: the whole file); asks first |
 | `v` … `a` / `o` | Apply or pull only the changed lines in the selection; asks first |
 | `O` | Replace the whole current proposal with its workspace copy; asks first |
@@ -991,9 +1049,11 @@ Every command accepts these, but a command's help lists only the ones that chang
 | `delete` | `-f <path>`, `[--workspace\|--meta]`, `[--json]` | Discard a staged proposal, propose a workspace deletion, or delete metadata |
 | `summarize` | `[-f <path>]`, `(-m <message>\|--stdin\|--clear)`, `[--session-message <message>]`, `[--json]` | Write session and file summaries |
 | `intent` | `[-m <text>\|--stdin\|--clear]`, `[--ref <ref>]...`, `[--remove-ref <ref>]...`, `[--json]` | Record the original request and related references |
-| `init`               | `[id]`, `[--json]`, `[--root <p>]`                                   | Initialize or reuse a staging session                             |
-| `use`                | `--session <id>`, `--tool <id>`, `--clear`                           | Bind session or tool to current shell                             |
-| `diff`               | `-f <f>`, `--all`, `-a`, `-c`, `-ac`, `--between <a> <b>`, `[--json]` | Review or apply visual diffs in editor; `--json` with the overview, `-a` or `-c` |
+| `init`               | `[id]`, `[-r]`, `[--json]`, `[--root <p>]`                           | Initialize or reuse a staging session; `-r` makes it reversed     |
+| `use`                | `--session <id>`, `--tool <id>`, `--base <ref>`, `--clear`           | Bind session or tool to current shell, or pin its base            |
+| `reset-base`         | `[-s <id>]`, `[--json]`                                              | Remove the base pinned with `use --base`                          |
+| `diff`               | `-f <f>`, `--all`, `-a`, `-c`, `-ac`, `--between <a> <b>`, `[--left <side>]`, `[--json]` | Review or apply visual diffs in editor; `--left` picks the side shown first; `--json` with the overview, `-a` or `-c` |
+| `compose`            | `[prefix ...]`, `[--base <dir>\|--base-rev <rev>]`, `[--json]`       | Check that reversed sessions split one change cleanly             |
 | `apply`              | `-f <f>`, `--all`, `[--force]`, `[-y]`, `[--json]`                   | Apply complete staged files to workspace                          |
 | `path`               | `-f <f>`, `[-w\|--meta\|--sandbox]`, `[-s <id>]`                      | Print the absolute path of the staged copy, workspace original, session file or sandbox entry |
 | `open`               | `-f <f>`, `[-w\|--meta\|--sandbox]`, `[-s <id>]`                      | Open the same files in your editor                                |
@@ -1001,7 +1061,7 @@ Every command accepts these, but a command's help lists only the ones that chang
 | `migrate`            | `--from <id>`, `[--to <id>]`, `(-f <q>\|--all)`, `[--force]`, `[--json]` | Copy staged files and metadata between sessions               |
 | `set`                | `[--repo]`, `--tool`, `--default-session`, `--root`                  | Save persistent preferences                                       |
 | `set-tool`           | `<id>`, `--name`, `--diff-cmd`, `--open-cmd`                         | Register custom editor adapter                                    |
-| `install-skill`      | `[--tool]`, `[--default]`, `[--target-dir]`, `[--configure-sandbox]` | Install `/stage` skill for agent harness                          |
+| `install-skill`      | `[--tool]`, `[--default]`, `[--target-dir]`, `[--skill]`, `[--configure-sandbox]` | Install `/stage` and `/unstage` skills for agent harness |
 | `install-completion` | `[--shell bash\|zsh\|powershell]`                                    | Install tab completion                                            |
 | `uninstall` | `[--yes] [--keep-sessions\|--remove-sessions]` | Remove the CLI and integrations; optionally delete known sessions |
 | `install-launcher`   |                                                                      | Install the standalone Windows launcher                           |

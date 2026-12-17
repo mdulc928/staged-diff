@@ -2,7 +2,7 @@
 
 Version 2.0.0 · revised October 7, 2026 · package `@melchi/staged`
 
-This specification defines the architectural and behavioral contract of `staged` and the `/stage` skill.
+This specification defines the architectural and behavioral contract of `staged` and the `/stage` skill. The `/unstage` skill (`UNSTAGE.md`) is a review workflow built on reversed sessions and `compose`.
 
 **Core Contract**: Proposed edits reside in isolated, inspectable files outside the Git working tree. The workspace remains unchanged until an explicit apply operation is executed.
 
@@ -121,12 +121,20 @@ Additional discovery roots are configured via `session_roots`. Discovery is expl
 - Prefix matching resolves exact matches first, then unique prefixes. Ambiguous prefixes list candidate matches and fail safely.
 - Session discovery is strictly scoped to the active repository root.
 
+### Reversed Sessions (`init -r`)
+
+- `staged init <id> -r` saves `reverse: true` in `session.json`. A reversed session stages the code from before a change that is already in the workspace; the change under review runs from staging to the workspace.
+- Storage, statuses used for apply, manifests and apply itself are unchanged. What is shown is reversed: the overview, `--sessions`, `--summary` and the TUI show `NEW FILE` for a staged deletion and `DELETED` for a staged file absent from the workspace; line counts swap added and removed; `diff` passes the staged copy as the left (old) file. Overview, `--sessions` and `init --json` report `reverse`.
+- `staged apply` (and `diff -a`) in a reversed session asks for confirmation, honouring `--yes`, because it undoes the change in the workspace. TUI apply prompts and hints say `undo`.
+- `diff --left staged|workspace` and `tui --left staged|workspace` choose the side shown on the left; the default is the old side (the workspace, or the staged copy when reversed). In the TUI `s` swaps the columns. Placement never changes which side is drawn as removed (red, `-`): that is the workspace, or the staged copy when reversed. The unified view lists a hunk's old lines first, and line apply and pull keep that order. Comments default to the workspace side in a reversed session.
+
 ### Session Base (`use --base`)
 
 - `staged use [<id>] --base <ref>` pins the session's merge baseline to git revision `<ref>`, resolved once to a commit and saved in `session.json` as `base: {ref, commit, set_at}`. It changes the session, not the shell binding; with an ID it also binds that session to the shell.
 - Every path the session already touches (base snapshots, staged files, rename sources, deletions) has its base snapshot reset to its `<ref>` contents through git's checkout filters, absent when the path does not exist there. Paths that are not regular files at `<ref>` keep their existing snapshot, with a note.
 - While a base is pinned, first-touch snapshots come from the pinned commit instead of the workspace, and `apply` records missing snapshots from it before planning, so files written directly into staging merge against it too. Snapshots reset after an apply or undo still record the workspace.
 - Requires a session whose workspace is a git repository root. An unknown or invalid revision fails without changing the session or the shell binding. `--base` cannot be combined with `--clear`.
+- `staged reset-base [-s <id>] [--json]` removes `base` from `session.json` and resets the base snapshot of every path the session touches to the current workspace (absent when the file does not exist). Without a pinned base it changes nothing and says so. `--json` prints `{session, removed, base, reset}`.
 
 ---
 
@@ -159,7 +167,8 @@ Global selection options (`-s`, `-t`, `--root`, `-v`, `-h`) are accepted before 
 | `intent [-m <text>\|--stdin\|--clear] [--ref <ref>]... [--remove-ref <ref>]...` | Write Intent | Record the original request and related PR/MR/issue references |
 | `staged --intent [--json]` | Read Intent | Print the original request, references, recorded time and origin branch |
 | `diff -v`, `diff --verbose` | Verbose Review | Show session and file summaries in the overview or before selected diffs |
-| `init [id]`              | Initialize               | Create or reuse session; bind to active shell                               |
+| `init [id] [-r]`         | Initialize               | Create or reuse session; bind to active shell; `-r`/`--reverse` marks it reversed (refused for a session with proposals) |
+| `compose [prefix ...]`   | Compose                  | Undo every reversed session's change at once; report `OVERLAP`, `TWICE`, and with `--base <dir>`/`--base-rev <rev>` also `MISMATCH` and `MISSING`; exit 1 on any |
 | `diff -f <f>`            | File Diff                | Open visual diff in configured editor                                       |
 | `diff --all`             | Bulk Diff                | Open visual diff sequentially for all pending changes                       |
 | `diff -f <f> -a`         | File Apply               | Apply single file immediately instead of opening diff                       |
@@ -179,10 +188,11 @@ Global selection options (`-s`, `-t`, `--root`, `-v`, `-h`) are accepted before 
 | `read\|write\|create\|delete\|path\|open --sandbox -f <path>` | Sandbox Files | Operate on sandbox support files; cannot be combined with `--meta` or `--workspace`; `write --sandbox --from-workspace` seeds from the workspace; writes inside clone entries are allowed, through links they are not |
 | `exec --staging [--cwd <path>] [--sync] -- <cmd>` | Staging Run | Run in `staging/` with only sandbox entries; afterwards discard created non-entry files and revert proposal edits unless `--sync`; incompatible with `--keep-sandbox` |
 | `use --session <id>`     | Bind Shell               | Bind session to current shell process                                       |
+| `reset-base`             | Reset Base               | Remove the base pinned with `use --base`; baselines come from the workspace again |
 | `migrate --from <id>`    | Migrate                  | Copy staged files and manifest entries between sessions; without `--to`, target the active session in the current workspace or create one |
 | `set [--repo]`           | Save Settings            | Store persistent configuration                                              |
 | `set-tool <id>`          | Register Tool            | Register custom editor CLI adapter                                          |
-| `install-skill`          | Install Skill            | Copy `SKILL.md` to harness skill directory                                  |
+| `install-skill`          | Install Skill            | Copy `SKILL.md` and `UNSTAGE.md` to `<registry>/stage/SKILL.md` and `<registry>/unstage/SKILL.md`; `--skill` selects one; `--target-dir` holds one skill (`stage` unless `--skill unstage`) |
 | `install-completion`     | Install Shell Completion | Configure Bash, Zsh, or PowerShell tab-completion; no launcher installation |
 | `uninstall` | Uninstall | Confirm tool/integration removal; separately opt into deleting sessions across known roots and repositories. `--yes` alone keeps sessions in noninteractive runs. |
 | `install-launcher`       | Install Windows Launcher | Write `staged.cmd`; leave PATH unchanged                                    |
@@ -305,6 +315,21 @@ If a query matches multiple files at any step, resolution halts and outputs all 
 - With `--keep`, the workspace and git index are left untouched and no backup is recorded; base snapshots are set to the `<ref>` contents (absent for new files and rename destinations) as if the workspace had been restored. `--keep` requires `--inverse`.
 - Moved paths are reset to `HEAD` in the git index. Undo does not restore the previous index state.
 - Refuses unmerged paths, paths that already have a proposal or are rename sources in the session, `--force`, and `--no-merge`. Symlinks, submodules, type changes, and `.staged.json` are skipped. Requires confirmation or `--yes`.
+
+### TUI Apply All (`Ctrl-A`)
+
+- `Ctrl-A`, in the diff or the file list, asks once and then applies every pending file through the same path as `staged apply --all`: branch protection, 3-way merge for drifted files, deletions and renames, and a single backup that one `staged undo` reverts. With nothing pending it only says so. In a reversed session the prompt and hint say it undoes the change.
+
+### TUI Signals
+
+- While the TUI runs it handles SIGINT, SIGTERM, SIGHUP and SIGQUIT itself, so the terminal is always restored (echo, line mode, main screen). A signal interrupts only the wait for a key; during an action such as an apply it takes effect once the action finishes.
+- SIGINT (Ctrl-C) cancels a comment being typed or a pending question, like Esc, and otherwise quits with status 0.
+- SIGTERM and SIGHUP leave curses, save view preferences and are then re-raised with their default action. SIGQUIT exits with status 131 instead of dumping core. Suspend (Ctrl-Z) and resize are left to curses.
+- A terminal that disappears without a SIGHUP (a closed window revokes it) makes every key read fail. The TUI then checks that stdin is still a terminal, and stops as on SIGHUP when it is not, or after 100 failed reads in a row, instead of retrying forever.
+
+### TUI Base Reset (`U`)
+
+- The TUI header shows a pinned base as `base <ref> (<commit>)`. `U` asks, then does what `staged reset-base` does; without a pinned base it only says so.
 
 ### TUI Pull (`o` / `O`)
 

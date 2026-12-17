@@ -20,6 +20,7 @@ from pathlib import Path, PureWindowsPath
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -55,7 +56,7 @@ DEFAULT_PROTECTED_BRANCHES = []
 STATUS_COLORS = {'APPLIED': '32', 'MERGED': '1;32', 'UNDONE': '1;36', 'MODIFIED': '33', 'NEW FILE': '36',
                  'RENAMED': '35', 'RELOCATED': '35', 'DELETED': '31', 'MISSING': '1;31'}
 STATUS_ORDER = ('MISSING', 'NEW FILE', 'MODIFIED', 'RENAMED', 'RELOCATED', 'DELETED', 'APPLIED')
-COMMANDS = ['read', 'write', 'create', 'copy', 'rename', 'delete', 'summarize', 'intent', 'init', 'diff', 'tui', 'feedback', 'apply', 'undo', 'fmt', 'check', 'exec', 'sandbox', 'link', 'clean', 'path', 'open', 'use', 'set', 'set-tool', 'migrate', 'install-skill', 'install-completion', 'install-launcher', 'install-highlighting', 'uninstall']
+COMMANDS = ['read', 'write', 'create', 'copy', 'rename', 'delete', 'summarize', 'intent', 'init', 'diff', 'tui', 'feedback', 'apply', 'undo', 'fmt', 'check', 'exec', 'sandbox', 'link', 'clean', 'path', 'open', 'use', 'set', 'set-tool', 'migrate', 'reset-base', 'compose', 'install-skill', 'install-completion', 'install-launcher', 'install-highlighting', 'uninstall']
 
 
 def is_reserved_windows_name(name):
@@ -382,6 +383,12 @@ class Session:
         for rel in self.deletions:
             safe_path(self.workspace, rel)
 
+    @property
+    def reversed(self):
+        """A reversed session (staged init --reverse) stages the code from before a change that is
+        already in the workspace, so reviews show the workspace change relative to staging."""
+        return self.metadata.get('reverse') is True
+
     def ensure_workspace(self):
         if not self.workspace.is_dir():
             raise StagedError('Session workspace does not exist: {}'.format(self.workspace))
@@ -659,26 +666,40 @@ class ToolAdapter:
         save_json(cli, settings)
         return True
 
-    def install_skill(self, target_dir=None):
+    def install_skill(self, target_dir=None, names=None):
+        """Install bundled skills; returns the installed SKILL.md paths.
+
+        In a native registry every skill gets its own directory (stage/, unstage/). An explicit
+        --target-dir is the directory that holds one SKILL.md, so it takes one skill: /stage
+        unless another is named."""
         roots = {'cursor': Path(HOME) / '.cursor/skills',
                  'claudecode': Path(HOME) / '.claude/skills',
                  'codex': Path(HOME) / '.agents/skills',
                  'windsurf': Path(HOME) / '.codeium/windsurf/skills',
                  'antigravity': Path(HOME) / '.gemini/config/skills',
                  'zed': Path(HOME) / '.agents/skills'}
+        names = list(names or (['stage'] if target_dir else BUNDLED_SKILLS))
         if target_dir:
-            target = Path(target_dir).expanduser().resolve()
+            if len(names) != 1:
+                raise StagedError('--target-dir holds one skill; choose it with --skill stage or --skill unstage.')
+            targets = [(names[0], Path(target_dir).expanduser().resolve())]
         elif self.id in roots:
-            target = roots[self.id] / 'stage'
+            targets = [(name, roots[self.id] / name) for name in names]
         else:
             raise StagedError('{} has no configured native skill registry. Pass --target-dir <skill-directory> for your agent harness.'.format(self.name))
-        source = REPO_ROOT / 'SKILL.md'
-        if not source.is_file():
-            raise StagedError('Missing bundled skill: ' + str(source))
-        copy_atomic(source, target / 'SKILL.md')
-        record_installed_file(target / 'SKILL.md')
-        return target / 'SKILL.md'
+        installed = []
+        for name, target in targets:
+            source = REPO_ROOT / BUNDLED_SKILLS[name]
+            if not source.is_file():
+                raise StagedError('Missing bundled skill: ' + str(source))
+            copy_atomic(source, target / 'SKILL.md')
+            record_installed_file(target / 'SKILL.md')
+            installed.append((name, target / 'SKILL.md'))
+        return installed
 
+
+# Skills shipped with staged: name -> bundled file, installed as <name>/SKILL.md.
+BUNDLED_SKILLS = {'stage': 'SKILL.md', 'unstage': 'UNSTAGE.md'}
 
 TOOL_REGISTRY = {}
 for key, name, command, diff, opening in [
@@ -789,12 +810,22 @@ def status_sort_key(status):
         return len(STATUS_ORDER)
 
 
+# In a reversed session the workspace holds the change, so a file staged but absent from the
+# workspace was deleted by it, and a staged deletion is a file it added.
+REVERSED_STATUS = {'NEW FILE': 'DELETED', 'DELETED': 'NEW FILE'}
+
+
+def shown_status(session, status):
+    """The status as a reviewer reads it: the workspace change, in a reversed session."""
+    return REVERSED_STATUS.get(status, status) if session.reversed else status
+
+
 def grouped_by_status(session, paths, proposed=None):
     """Order paths by status group, then path, for human-readable listings."""
     known = None if proposed is None else set(proposed)
     rows = []
     for rel in paths:
-        status = session.status(rel) if known is None or rel in known else None
+        status = shown_status(session, session.status(rel)) if known is None or rel in known else None
         rows.append((status_sort_key(status), rel, status))
     rows.sort(key=lambda item: (item[0], item[1]))
     return [(status, rel) for _, rel, status in rows]
@@ -957,7 +988,8 @@ def list_sessions(sessions, as_json=False):
         rows.append({'session': session.id, 'workspace': str(session.workspace),
                      'workspace_exists': session.workspace.is_dir(), 'staging': str(session.staging),
                      'changes': count, 'branch': session.metadata.get('branch'),
-                     'summary': session.summaries()['session'], 'intent': session.intent()})
+                     'reverse': session.reversed, 'summary': session.summaries()['session'],
+                     'intent': session.intent()})
     if as_json:
         print(json.dumps(rows))
         return
@@ -970,6 +1002,8 @@ def list_sessions(sessions, as_json=False):
         print('{}  {}  {}'.format(color(row['session'].ljust(id_width), '1;36'), color(count.ljust(10), '33'),
                                   color(workspace, '1')))
         pairs = [('Staging', row['staging'], '2')]
+        if row['reverse']:
+            pairs.append(('Direction', 'reversed: staging holds the code before the workspace change', '35'))
         intent = row['intent']
         if intent['text']:
             text = summary_text(intent['text'])
@@ -993,7 +1027,8 @@ def overview_data(ctx, session):
                       'added': stats[0], 'removed': stats[1]})
     return {'session': session.id, 'workspace': str(session.workspace), 'staging': str(session.staging),
             'tool': ctx.tool().id, 'branch': branch, 'origin_branch': session.metadata.get('branch'),
-            'base': session_base(session), 'intent': session.intent(), 'summary': summaries['session'], 'files': files}
+            'base': session_base(session), 'reverse': session.reversed, 'intent': session.intent(),
+            'summary': summaries['session'], 'files': files}
 
 
 def overview(ctx, session, as_json=False):
@@ -1009,6 +1044,8 @@ def overview(ctx, session, as_json=False):
                              ('Branch', branch or '(not a Git repository)', '31' if protected else '32')]
                             + ([('Base', '{} ({})'.format(pinned['ref'], pinned['commit'][:7]))]
                                if pinned else [])
+                            + ([('Direction', 'reversed: staging holds the code before the workspace change', '35')]
+                               if session.reversed else [])
                             + [('Staging', str(session.staging))]):
         print(line)
     print(flush=True)
@@ -1061,7 +1098,10 @@ def review(ctx, session, target):
         write_text_file(empty, '')
         left = original if original.is_file() else empty
         right = empty if rel in session.deletions else proposed
-        print('Review {}: {}'.format(status_token(session.status(rel)), rel), flush=True)
+        side = getattr(ctx.args, 'left', None) or ('staged' if session.reversed else 'workspace')
+        if side == 'staged':
+            left, right = right, left
+        print('Review {}: {}'.format(status_token(shown_status(session, session.status(rel))), rel), flush=True)
         if summaries is not None:
             show_summary_text(summaries['files'].get(rel, ''))
         run_editor(tool.get_diff_command(left, right), terminal)
@@ -1623,6 +1663,9 @@ def apply_changes(ctx, session, target):
     paths = selected(session, target)
     preflight(session, paths)
     guard_apply(ctx, session)
+    if session.reversed:
+        confirm('Session {} is reversed: applying undoes its change in the workspace for {} file(s). Continue?'.format(
+            session.id, len(paths)), getattr(ctx.args, 'yes', False))
     plan = plan_apply_changes(ctx, session, paths)
 
     backup_id, bdir, recorded_paths = begin_backup(
@@ -1920,6 +1963,23 @@ def set_session_base(session, ref):
     return commit, recorded, [rel for rel, item in found.items() if item is None]
 
 
+def reset_session_base(session):
+    """Unpin the session's merge baseline (staged reset-base).
+
+    Every path the session touches gets its baseline from the current workspace again, as in a
+    session created now without a base. Returns the pinned base that was removed, or None."""
+    pinned = session_base(session)
+    if pinned is None:
+        return None
+    rels = set(load_base_metadata(session)['files']) | set(session.paths(fresh=True))
+    rels.update(old for rel, old in session.manifest.items() if rel != '_deletions')
+    del session.metadata['base']
+    save_json(session.directory / 'session.json', session.metadata)
+    for rel in sorted(rels):
+        record_base_snapshot(session, rel, reset=True)
+    return dict(pinned, reset=len(rels))
+
+
 def prune_empty_parents(path, stop):
     parent = Path(path).parent
     while parent != stop and parent.is_dir() and not any(parent.iterdir()):
@@ -2059,6 +2119,193 @@ def inverse_apply(ctx, session, target):
     return result
 
 # ===========================================================================
+# Compose: fold reversed sessions together and compare them with the code before the change
+# ===========================================================================
+
+# Version control metadata `compose --base` never walks; it also skips HEAVY_CLONE_DIRS, the bulky
+# dependency and build trees exec clones wholesale.
+VCS_DIRS = frozenset({'.git', '.hg', '.svn'})
+
+
+def _line_edits(old_lines, new_lines):
+    """The (start, end, replacement) edits that turn old_lines into new_lines."""
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    return [(i1, i2, tuple(new_lines[j1:j2])) for tag, i1, i2, j1, j2 in matcher.get_opcodes() if tag != 'equal']
+
+
+def _edits_clash(a, b):
+    """Whether two edits of the same text touch the same lines, as three_way_merge_difflib decides."""
+    (s1, e1, _), (s2, e2, _) = sorted((a, b))
+    return s2 < e1 or (s2 == e1 and (s1 == e1 or s2 == e2))
+
+
+def _decoded(data):
+    try:
+        return data.decode('utf-8')
+    except UnicodeDecodeError:
+        return None
+
+
+def compose_file(current, befores):
+    """Undo every session's change to one file at once.
+
+    `current` is the workspace contents (None: absent); `befores` maps session ID to that session's
+    "before" contents (None: the file did not exist before its change). Returns (composed contents,
+    problems), where each problem is (kind, session IDs)."""
+    if not befores:
+        return current, []
+    if any(data is None for data in befores.values()):
+        # A session that added the file undoes it entirely, edits of other sessions included.
+        return None, []
+    problems = []
+    changed = {sid: data for sid, data in befores.items() if data != current}
+    if current is None or len(changed) <= 1 or _decoded(current) is None or any(
+            _decoded(data) is None for data in changed.values()):
+        distinct = set(changed.values())
+        if len(distinct) > 1:
+            problems.append(('OVERLAP', sorted(changed)))
+        elif len(changed) > 1:
+            problems.append(('TWICE', sorted(changed)))
+        return (next(iter(distinct)) if distinct else current), problems
+    base = _decoded(current).splitlines(keepends=True)
+    edits = []   # (start, end, replacement, session)
+    for sid, data in sorted(changed.items()):
+        edits.extend(edit + (sid,) for edit in _line_edits(base, _decoded(data).splitlines(keepends=True)))
+    edits.sort(key=lambda edit: (edit[0], edit[1]))
+    kept = []
+    for edit in edits:
+        clash = next((other for other in kept if other[3] != edit[3] and _edits_clash(other[:3], edit[:3])), None)
+        if clash is None:
+            kept.append(edit)
+        elif clash[:3] == edit[:3]:
+            problems.append(('TWICE', sorted({clash[3], edit[3]})))
+        else:
+            problems.append(('OVERLAP', sorted({clash[3], edit[3]})))
+    out, cursor = [], 0
+    for start, end, replacement, _sid in sorted(kept, key=lambda edit: (edit[0], edit[1])):
+        out.extend(base[cursor:start])
+        out.extend(replacement)
+        cursor = max(cursor, end)
+    out.extend(base[cursor:])
+    unique = []
+    for problem in problems:
+        if problem not in unique:
+            unique.append(problem)
+    return ''.join(out).encode('utf-8'), unique
+
+
+def session_befores(session):
+    """Map workspace-relative paths to a reversed session's "before" contents (None: absent before)."""
+    result = {}
+    for rel in session.paths(fresh=True):
+        staged_file = safe_path(session.staging, rel)
+        if rel in session.deletions or not staged_file.is_file():
+            result[rel] = None   # a staged deletion: the change added this file
+            continue
+        result[rel] = staged_file.read_bytes()
+        origin = session.manifest.get(rel, rel)
+        if origin != rel:
+            result.setdefault(origin, None)   # the change renamed rel to origin
+    return result
+
+
+def _walk_files(root):
+    found = set()
+    for current, dirs, files in os.walk(root):
+        dirs[:] = [name for name in dirs if name not in VCS_DIRS and name not in HEAVY_CLONE_DIRS]
+        for name in files:
+            path = Path(current) / name
+            if path.is_file() and not path.is_symlink():
+                found.add(path.relative_to(root).as_posix())
+    return found
+
+
+def _read_optional(path):
+    return path.read_bytes() if path.is_file() else None
+
+
+def compose_sessions(ctx, ids=(), base_dir=None, base_rev=None, as_json=False):
+    """Check that the reversed sessions of this workspace split one change cleanly.
+
+    Each reversed session stages the workspace without one part of the change. Undoing every part at
+    once must not hit the same lines twice, and with a base it must reproduce the base exactly."""
+    sessions = [session for session in ctx.sessions() if session.reversed
+                and (not ids or any(session.id.startswith(prefix) for prefix in ids))]
+    if not sessions:
+        raise StagedError('No reversed sessions{} in this workspace; create them with staged init --reverse.'.format(
+            ' matching ' + ', '.join(ids) if ids else ''))
+    sessions.sort(key=lambda session: session.id)
+    workspace = ctx.workspace
+    befores = {}   # rel -> {session id: before contents}
+    for session in sessions:
+        for rel, data in session_befores(session).items():
+            befores.setdefault(rel, {})[session.id] = data
+
+    base_label, read_base, paths = None, None, set(befores)
+    if base_dir is not None:
+        root = Path(base_dir).expanduser().resolve()
+        if not root.is_dir():
+            raise StagedError('Base directory not found: ' + str(root))
+        base_label = str(root)
+        read_base = lambda rel: _read_optional(safe_path(root, rel))
+        for rel in _walk_files(root) | _walk_files(workspace):
+            if _read_optional(root / rel) != _read_optional(workspace / rel):
+                paths.add(rel)
+    elif base_rev is not None:
+        if get_git_root(workspace) != workspace:
+            raise StagedError('--base-rev needs a workspace that is a git repository root: ' + str(workspace))
+        commit = git_output(workspace, 'rev-parse', '--verify', '--quiet', base_rev + '^{commit}')
+        if not commit or base_rev.startswith('-'):
+            raise StagedError('Unknown base revision: ' + base_rev)
+        base_label = '{} ({})'.format(base_rev, commit[:7])
+
+        def read_base(rel):
+            found = git_revision_file(workspace, commit, rel)
+            return found[0] if found else None
+        listed = git_bytes(workspace, '-c', 'core.quotePath=false', 'diff', '--name-only', '-z', '--no-renames',
+                           commit, '--')
+        listed += b'\0' + git_bytes(workspace, '-c', 'core.quotePath=false', 'ls-files', '--others',
+                                    '--exclude-standard', '-z')
+        for item in listed.split(b'\0'):
+            rel = os.fsdecode(item)
+            if rel and not rel.endswith('/') and read_base(rel) != _read_optional(safe_path(workspace, rel)):
+                paths.add(rel)
+
+    problems = []
+    for rel in sorted(paths):
+        owners = befores.get(rel, {})
+        composed, found = compose_file(_read_optional(safe_path(workspace, rel)), owners)
+        problems.extend({'path': rel, 'kind': kind, 'sessions': sids} for kind, sids in found)
+        if read_base is None:
+            continue
+        if not owners:
+            problems.append({'path': rel, 'kind': 'MISSING', 'sessions': []})
+        elif not found and composed != read_base(rel):
+            problems.append({'path': rel, 'kind': 'MISMATCH', 'sessions': sorted(owners)})
+    result = {'sessions': [session.id for session in sessions], 'files': len(befores), 'base': base_label,
+              'ok': not problems, 'problems': problems}
+    if as_json:
+        print(json.dumps(result))
+        return result
+    explain = {'OVERLAP': '{} change the same lines differently',
+               'TWICE': '{} make the same change; keep it in one session',
+               'MISMATCH': 'undoing {} does not give the base',
+               'MISSING': 'differs from the base, but no session has it'}
+    for problem in problems:
+        names = ' and '.join(problem['sessions'])
+        print('{}  {}: {}'.format(color(problem['kind'].ljust(8), '31'), problem['path'],
+                                  explain[problem['kind']].format(names)))
+    summary = 'Composed {} reversed session(s) over {} file(s)'.format(len(sessions), len(befores))
+    if problems:
+        print('{}: {} problem(s).'.format(summary, len(problems)))
+    elif base_label:
+        print('{}: together they undo exactly the change since {}.'.format(summary, base_label))
+    else:
+        print('{}: no two sessions touch the same lines. Pass --base or --base-rev to check that '
+              'nothing is missing.'.format(summary))
+    return result
+
+# ===========================================================================
 # Diff Line Stats, Virtual Buffer Formatter, Overlay Checker & Sandbox Exec
 # ===========================================================================
 
@@ -2136,8 +2383,15 @@ def _count_line_diff(old_bytes, new_bytes):
 
 def file_diff_stats(session, rel):
     """Compute `DiffStats(added, removed, binary=..., status=...)` between workspace original
-    and staged proposal for `rel`.
+    and staged proposal for `rel`; in a reversed session, from the staged copy to the workspace.
     """
+    stats = _staged_diff_stats(session, rel)
+    if not session.reversed:
+        return stats
+    return DiffStats(stats.removed, stats.added, binary=stats.binary, status=shown_status(session, stats.status))
+
+
+def _staged_diff_stats(session, rel):
     status = session.status(rel)
     original = session.original(rel)
 
@@ -4146,7 +4400,14 @@ def configure_feedback_parser(parser):
 def configure_tui_parser(parser):
     """Configure argparse options on the `staged tui` subparser."""
     parser.add_argument('-f', '--file', help='initial proposed file to focus in the TUI')
+    add_left_option(parser)
     return parser
+
+
+def add_left_option(parser):
+    parser.add_argument('--left', choices=('staged', 'workspace'), metavar='SIDE',
+                        help='side to show on the left: staged or workspace (default: the old side; '
+                             'the workspace, or the staged copy in a reversed session)')
 
 
 def handle_feedback(ctx, session, args, clipboard_runner=None):
@@ -4444,7 +4705,9 @@ def build_side_by_side_rows(orig_lines, staged_lines):
     return rows, hunks
 
 
-def build_unified_rows(orig_lines, staged_lines):
+def build_unified_rows(orig_lines, staged_lines, staged_first=False):
+    """Unified rows; within a hunk workspace lines come first, or staged lines with `staged_first`
+    (a reversed session, where the staged side is the old one)."""
     matcher = difflib.SequenceMatcher(None, orig_lines, staged_lines)
     rows = []
     hunks = []
@@ -4474,28 +4737,27 @@ def build_unified_rows(orig_lines, staged_lines):
                 'staged_end': j2,
                 'first_row': len(rows),
             })
-            for li in range(i1, i2):
-                rows.append({
-                    'kind': 'delete',
-                    'prefix': '-',
-                    'hunk_index': hunk_idx,
-                    'left_lineno': li + 1,
-                    'right_lineno': None,
-                    'text': orig_lines[li],
-                    'left_text': orig_lines[li],
-                    'right_text': None,
-                })
-            for ri in range(j1, j2):
-                rows.append({
-                    'kind': 'insert',
-                    'prefix': '+',
-                    'hunk_index': hunk_idx,
-                    'left_lineno': None,
-                    'right_lineno': ri + 1,
-                    'text': staged_lines[ri],
-                    'left_text': None,
-                    'right_text': staged_lines[ri],
-                })
+            workspace_rows = [{
+                'kind': 'delete',
+                'prefix': '-',
+                'hunk_index': hunk_idx,
+                'left_lineno': li + 1,
+                'right_lineno': None,
+                'text': orig_lines[li],
+                'left_text': orig_lines[li],
+                'right_text': None,
+            } for li in range(i1, i2)]
+            staged_rows = [{
+                'kind': 'insert',
+                'prefix': '+',
+                'hunk_index': hunk_idx,
+                'left_lineno': None,
+                'right_lineno': ri + 1,
+                'text': staged_lines[ri],
+                'left_text': None,
+                'right_text': staged_lines[ri],
+            } for ri in range(j1, j2)]
+            rows.extend(staged_rows + workspace_rows if staged_first else workspace_rows + staged_rows)
     return rows, hunks
 
 
@@ -4510,7 +4772,7 @@ def file_line_delta(session, rel_path):
             removed += (i2 - i1)
         if tag in ('replace', 'insert'):
             added += (j2 - j1)
-    return added, removed
+    return (removed, added) if session.reversed else (added, removed)
 
 
 class _TuiApplyContext:
@@ -4607,6 +4869,8 @@ def splice_chosen_lines(orig_raw, staged_raw, lines, layout='side-by-side', into
         right = [('staged', n) for n in range(hunk['staged_start'], hunk['staged_end'])]
         if layout == 'unified':
             order = left + right
+        elif layout == 'unified-staged-first':
+            order = right + left
         else:
             order = [item for k in range(max(len(left), len(right))) for item in left[k:k + 1] + right[k:k + 1]]
         for side, n in order:
@@ -4652,6 +4916,20 @@ def apply_file_from_tui(session, rel_path, ctx=None):
     lines = [line for line in output.getvalue().splitlines() if line.strip()]
     status = re.sub(r'\x1b\[[0-9;]*m', '', lines[-1]).split(']')[0].lstrip('[').strip() if lines else ''
     return status or session.status(rel_path)
+
+
+def apply_all_from_tui(session, ctx=None):
+    """Apply every proposed file in one backup, with the same checks and merge as `staged apply --all`.
+    Returns the changed paths with their statuses; already applied files are left out."""
+    pending = {rel for rel in session.paths(fresh=True) if session.status(rel) != 'APPLIED'}
+    output = io.StringIO()
+    stdout = sys.stdout
+    sys.stdout = output  # apply_changes reports on stdout; curses owns the screen.
+    try:
+        result = apply_changes(_TuiApplyContext(ctx), session, None)
+    finally:
+        sys.stdout = stdout
+    return [item for item in result['applied'] if item['path'] in pending]
 
 
 def pull_sources(session, rel_path):
@@ -4754,6 +5032,7 @@ TUI_KEYS = [
     ]),
     ('VIEW', [
         ('u', 'Toggle side-by-side / unified diff'),
+        ('s', 'Swap the workspace and staged columns'),
         ('z', 'Fold all unchanged lines, or open every fold in the file'),
         ('v ... z', 'Fold the selected unchanged lines (in a new or deleted file: any selected lines)'),
         ('Enter or z on a fold', 'Open that fold'),
@@ -4779,6 +5058,8 @@ TUI_KEYS = [
         ('a', 'Apply the hunk at the cursor (the whole file from the file list); asks first'),
         ('v ... a', 'Apply only the changed lines in the selection; asks first'),
         ('A', 'Apply the whole current file; asks first'),
+        ('Ctrl-A', 'Apply every pending file at once, like staged apply --all; asks first, one staged undo'),
+        ('U', 'Unpin the session base, so baselines come from the workspace again; asks first'),
         ('o', 'Pull the workspace side of the hunk at the cursor into the session (the whole file from the file list); asks first'),
         ('v ... o', 'Pull only the changed lines in the selection into the session; asks first'),
         ('O', 'Replace the whole current proposal with the workspace copy; asks first'),
@@ -4794,9 +5075,11 @@ TUI_KEYS = [
 # and `?` comes first so the full key reference is always one key away.
 TUI_HINTS = {
     'files': [('?', 'all keys'), ('j/k', 'move'), ('Enter', 'open/fold'), ('←/→', 'fold'), ('t', 'tree'),
-              ('B', 'full width'), ('a', 'apply file'), ('o', 'pull file'), ('Tab', 'diff'), ('q', 'quit')],
+              ('B', 'full width'), ('a', 'apply file'), ('^A', 'apply all'), ('o', 'pull file'), ('Tab', 'diff'),
+              ('q', 'quit')],
     'diff': [('?', 'all keys'), ('j/k', 'line'), ('n/p', 'hunk'), ('J/K', 'file'), ('v', 'select'),
-             ('c', 'comment'), ('a', 'apply hunk'), ('o', 'pull hunk'), ('z', 'fold'), ('Tab', 'files'), ('q', 'quit')],
+             ('c', 'comment'), ('a', 'apply hunk'), ('^A', 'apply all'), ('o', 'pull hunk'), ('z', 'fold'),
+             ('Tab', 'files'), ('q', 'quit')],
     'select': [('?', 'all keys'), ('j/k', 'extend'), ('c', 'comment'), ('a', 'apply lines'), ('o', 'pull lines'),
                ('z', 'fold'), ('v/Esc', 'clear'), ('q', 'quit')],
     'comment': [('?', 'all keys'), ('e', 'edit comment'), ('r', 'resolve/reopen'), ('x', 'delete comment'),
@@ -4938,9 +5221,12 @@ def _clip_path(path, width):
 class TuiState:
     """Pure state machine and frame renderer for the 2-pane interactive diff TUI."""
 
-    def __init__(self, session, target_file=None, ctx=None, clipboard_runner=None, prefs=None):
+    def __init__(self, session, target_file=None, ctx=None, clipboard_runner=None, prefs=None, left=None):
         self.session = session
         self.ctx = ctx
+        # Which column the staged copy takes in the side-by-side view (s swaps it). By default the old
+        # side is on the left: the workspace, or the staged copy in a reversed session.
+        self.staged_left = session.reversed if left is None else left == 'staged'
         self.clipboard_runner = clipboard_runner
         self.branch = get_git_branch(session.workspace) or '(detached)'
         self.has_pygments = self._pygments_available()
@@ -4964,7 +5250,8 @@ class TuiState:
         self.panel = None  # None, 'help' or 'info'
         self.panel_offset = 0  # first panel line shown; long panels scroll
         self.panel_rows = 10
-        self.active_side = 'staged'
+        # Comments go on the code under review: the proposal, or the workspace change in a reversed session.
+        self.active_side = 'workspace' if session.reversed else 'staged'
 
         self.file_index = 0
         self.cursor_row = 0
@@ -5112,8 +5399,10 @@ class TuiState:
         # Expand tabs so terminal columns match character offsets.
         orig_lines = [line.expandtabs(4) for line in self.drawn_lines[0]]
         staged_lines = [line.expandtabs(4) for line in self.drawn_lines[1]]
-        build = build_side_by_side_rows if self.diff_mode == 'side-by-side' else build_unified_rows
-        self.rows, self.hunks = build(orig_lines, staged_lines)
+        if self.diff_mode == 'side-by-side':
+            self.rows, self.hunks = build_side_by_side_rows(orig_lines, staged_lines)
+        else:
+            self.rows, self.hunks = build_unified_rows(orig_lines, staged_lines, staged_first=self.session.reversed)
         self.file_all_changed = not any(row['kind'] == 'equal' for row in self.rows)
         # Lines with comments are never folded, so their comments stay in view.
         commented = {(c['side'], line) for c in self.file_comments(rel)
@@ -5383,6 +5672,13 @@ class TuiState:
             self.set_status('Error: {}'.format(exc), error=True)
             return 'error'
 
+    def interrupt(self):
+        """Ctrl-C: cancel a comment being typed or a pending question, like Esc; otherwise quit."""
+        if self.input_mode or self.pending_confirm is not None:
+            return self.handle_key('ESC')
+        self.should_quit = True
+        return 'quit'
+
     def _dispatch_key(self, key):
         self.status_is_error = False
         if self.input_mode:
@@ -5395,7 +5691,7 @@ class TuiState:
         return result
 
     # Keys that work on diff lines; pressed while the diff is hidden, they bring it back first.
-    DIFF_ONLY_KEYS = frozenset(('n', 'p', 'v', ' ', 'w', 'c', 'e', 'r', 'x', 'u', 'z', 'W'))
+    DIFF_ONLY_KEYS = frozenset(('n', 'p', 'v', ' ', 'w', 'c', 'e', 'r', 'x', 'u', 's', 'z', 'W'))
 
     def _dispatch_view_key(self, key):
         if self.panel is not None:
@@ -5499,6 +5795,13 @@ class TuiState:
         self.rebuild_diff_rows(preserve=True)
         self.set_status('Switched to {} diff.'.format(self.diff_mode))
         return 'toggle_diff_mode'
+
+    def _key_swap(self, key):
+        self.staged_left = not self.staged_left
+        self.set_status('{} copy on the left{}.'.format(
+            'Staged' if self.staged_left else 'Workspace',
+            '' if self.diff_mode == 'side-by-side' else ' (shown in the side-by-side view)'))
+        return 'swap_sides'
 
     def _key_syntax(self, key):
         if not self.has_pygments:
@@ -5646,11 +5949,14 @@ class TuiState:
         if self.token_candidates and self.token_index is not None:
             self._cycle_token(-1 if left else 1)
             return 'prev_token' if left else 'next_token'
-        self.active_side = 'workspace' if left else 'staged'
+        # The key picks the column on that side of the screen, wherever the staged copy is placed.
+        self.active_side = 'staged' if left == self.staged_left else 'workspace'
         self._clear_token_selection()
         self.set_status('Comments target the {} side.'.format(
-            'workspace (original)' if left else 'staged (proposal)'))
-        return 'side_workspace' if left else 'side_staged'
+            ('workspace (with the change)' if self.session.reversed else 'workspace (original)')
+            if self.active_side == 'workspace' else
+            ('staged (before the change)' if self.session.reversed else 'staged (proposal)')))
+        return 'side_' + self.active_side
 
     def _key_visual(self, key):
         if self.visual_anchor_row is None:
@@ -5752,17 +6058,40 @@ class TuiState:
                 self.set_status('Move to a file to apply it.')
                 return 'noop'
         drift = branch_drift_note(self.session)
+        undo = self.session.reversed  # applying a reversed session undoes its change in the workspace
         if key == 'A' or self.focus_pane == 'files' or rel in self.session.deletions:
-            verb = 'Delete' if rel in self.session.deletions else 'Apply'
+            verb = 'Delete' if rel in self.session.deletions else 'Undo the change to' if undo else 'Apply'
             return self._ask('apply_file', '{} {} in the workspace?{}'.format(verb, rel, drift), rel=rel)
         if self.visual_anchor_row is not None:
-            return self._ask_lines('apply_lines', 'Apply {} to the workspace?' + drift, rel)
+            question = 'Undo {} in the workspace?' if undo else 'Apply {} to the workspace?'
+            return self._ask_lines('apply_lines', question + drift, rel)
         hunk_idx = self.current_hunk_index()
         if hunk_idx is None:
             self.set_status('No hunk to apply in {}.'.format(rel))
             return 'noop'
-        return self._ask('apply_hunk', 'Apply hunk {}/{} of {} to the workspace?{}'.format(
-            hunk_idx + 1, len(self.hunks), rel, drift), rel=rel, hunk=hunk_idx)
+        question = 'Undo hunk {}/{} of {} in the workspace?{}' if undo else 'Apply hunk {}/{} of {} to the workspace?{}'
+        return self._ask('apply_hunk', question.format(hunk_idx + 1, len(self.hunks), rel, drift),
+                         rel=rel, hunk=hunk_idx)
+
+    def _key_apply_all(self, key):
+        pending = [rel for rel in self.session.paths(fresh=True) if self.session.status(rel) != 'APPLIED']
+        if not pending:
+            self.set_status('Nothing left to apply.')
+            return 'noop'
+        drift = branch_drift_note(self.session)
+        if self.session.reversed:
+            question = 'Undo the change in all {} pending file(s) in the workspace?{}'
+        else:
+            question = 'Apply all {} pending file(s) to the workspace?{}'
+        return self._ask('apply_all', question.format(len(pending), drift), count=len(pending))
+
+    def _key_reset_base(self, key):
+        pinned = session_base(self.session)
+        if pinned is None:
+            self.set_status('Session {} has no pinned base.'.format(self.session.id))
+            return 'noop'
+        return self._ask('reset_base', 'Unpin base {} ({})? Baselines will come from the workspace again.'.format(
+            pinned['ref'], pinned['commit'][:7]))
 
     def _key_pull(self, key):
         rel = self.current_file
@@ -5793,7 +6122,8 @@ class TuiState:
             return 'noop'
         added = sum(side == 'staged' for side, _ in lines)
         what = 'the selected lines (+{} -{}) of {}'.format(added, len(lines) - added, rel)
-        return self._ask(action, question.format(what), rel=rel, lines=lines, layout=self.diff_mode,
+        layout = 'unified-staged-first' if self.diff_mode == 'unified' and self.session.reversed else self.diff_mode
+        return self._ask(action, question.format(what), rel=rel, lines=lines, layout=layout,
                          drawn=self.drawn_lines, what=what)
 
     def _key_yank(self, key):
@@ -5835,6 +6165,18 @@ class TuiState:
             self.set_status('{} {}{}. Undo with staged undo.'.format(
                 'Applied' if action == 'apply_lines' else 'Pulled', pending['what'],
                 '' if action == 'apply_lines' else ' into the session'))
+        elif action == 'reset_base':
+            removed = reset_session_base(self.session)
+            self.refresh_inventory()
+            self.set_status('No longer merging against {} ({}); {} baseline(s) now record the workspace.'.format(
+                removed['ref'], removed['commit'][:7], removed['reset']) if removed else 'No pinned base.')
+        elif action == 'apply_all':
+            applied = apply_all_from_tui(self.session, ctx=self.ctx)
+            self.refresh_inventory()
+            merged = sum(1 for item in applied if item['status'] == 'MERGED')
+            self.set_status('{} {} file(s){}. Undo all of it with staged undo.'.format(
+                'Undid the change in' if self.session.reversed else 'Applied',
+                len(applied), ' ({} merged)'.format(merged) if merged else ''))
         elif action == 'apply_file':
             status = apply_file_from_tui(self.session, pending['rel'], ctx=self.ctx)
             self.refresh_inventory()
@@ -5922,7 +6264,7 @@ class TuiState:
 
     KEY_HANDLERS = {
         '?': _key_help, 'h': _key_help, 'i': _key_info, 'q': _key_quit, 'ESC': _key_quit,
-        'b': _key_sidebar, 'B': _key_files_only, 't': _key_tree, 'TAB': _key_tab, 'BTAB': _key_tab, 'u': _key_mode, 'z': _key_fold, 'W': _key_wrap,
+        'b': _key_sidebar, 'B': _key_files_only, 't': _key_tree, 'TAB': _key_tab, 'BTAB': _key_tab, 'u': _key_mode, 's': _key_swap, 'z': _key_fold, 'W': _key_wrap,
         'H': _key_syntax, 'R': _key_reload,
         'j': _key_down, 'DOWN': _key_down, 'k': _key_up, 'UP': _key_up,
         'CTRL_D': _key_page, 'PGDN': _key_page, 'CTRL_U': _key_page, 'PGUP': _key_page,
@@ -5930,7 +6272,7 @@ class TuiState:
         'J': _key_file, 'K': _key_file, 'n': _key_hunk, 'p': _key_hunk,
         '[': _key_side, 'LEFT': _key_side, ']': _key_side, 'RIGHT': _key_side,
         'v': _key_visual, ' ': _key_visual, 'w': _key_token, 'c': _key_comment,
-        'e': _key_edit_comment, 'r': _key_resolve, 'x': _key_delete_comment, 'a': _key_apply, 'A': _key_apply,
+        'e': _key_edit_comment, 'r': _key_resolve, 'x': _key_delete_comment, 'a': _key_apply, 'A': _key_apply, 'CTRL_A': _key_apply_all, 'U': _key_reset_base,
         'o': _key_pull, 'O': _key_pull, 'y': _key_yank,
     }
 
@@ -5971,15 +6313,19 @@ class TuiState:
         if self.diff_mode == 'side-by-side':
             half_w = max(10, (width - 3) // 2)
             columns = []
-            for side, cell_w in (('left', half_w), ('right', width - half_w - 3)):
+            # Rows keep the workspace as `left` and the staged copy as `right`. The old side (red, -) is the
+            # workspace, or the staged copy in a reversed session; staged_left only decides placement.
+            old_side = 'right' if self.session.reversed else 'left'
+            sides = ('right', 'left') if self.staged_left else ('left', 'right')
+            for side, cell_w in zip(sides, (half_w, width - half_w - 3)):
                 lineno = row[side + '_lineno']
                 if lineno is None:
                     columns.append(([StyledLine(flag).add(' ' * (cell_w - 1), 'filler')], 'filler', cell_w))
                     continue
                 changed = row['kind'] != 'equal'
-                style = ('del' if side == 'left' else 'add') if changed else None
+                style = ('del' if side == old_side else 'add') if changed else None
                 gutter_style = style + '_gutter' if changed else 'gutter'
-                gutter = '{}{:4d} {} '.format(flag, lineno, ('-' if side == 'left' else '+') if changed else ' ')
+                gutter = '{}{:4d} {} '.format(flag, lineno, ('-' if side == old_side else '+') if changed else ' ')
                 spans = row.get(side + '_spans', []) if row['kind'] == 'replace' else ()
                 cells = self._code_chunks(row[side + '_text'] or '', cell_w - len(gutter), style, spans)
                 lines = [StyledLine(gutter if i == 0 else ' ' * len(gutter), gutter_style).extend(cell).fit(cell_w)
@@ -6001,7 +6347,13 @@ class TuiState:
         style = {'delete': 'del', 'insert': 'add'}.get(row['kind'])
         l_no = '{:4d}'.format(row['left_lineno']) if row['left_lineno'] is not None else '    '
         r_no = '{:4d}'.format(row['right_lineno']) if row['right_lineno'] is not None else '    '
-        gutter = '{} {} {} {} '.format(flag, l_no, r_no, row['prefix'])
+        prefix = row['prefix']
+        if self.session.reversed:
+            # Workspace lines are the new side: staged-only lines read as removed, workspace-only as added.
+            style = {'del': 'add', 'add': 'del'}.get(style)
+            prefix = {'-': '+', '+': '-'}.get(prefix, prefix)
+            l_no, r_no = r_no, l_no
+        gutter = '{} {} {} {} '.format(flag, l_no, r_no, prefix)
         gutter_style = style + '_gutter' if style else 'gutter'
         cells = self._code_chunks(row['text'], width - len(gutter), style)
         return [StyledLine(gutter if i == 0 else ' ' * len(gutter), gutter_style).extend(cell)
@@ -6183,12 +6535,15 @@ class TuiState:
         if self.diff_mode == 'side-by-side':
             half_w = max(10, (width - 3) // 2)
             header = StyledLine()
-            for label, side, cell_w in (('Workspace Original', 'workspace', half_w),
-                                        ('Staged Proposal', 'staged', width - half_w - 3)):
+            workspace_label = 'Workspace · with the change' if self.session.reversed else 'Workspace Original'
+            staged_label = 'Staged · before the change' if self.session.reversed else 'Staged Proposal'
+            labels = (((staged_label, 'staged'), (workspace_label, 'workspace')) if self.staged_left
+                      else ((workspace_label, 'workspace'), (staged_label, 'staged')))
+            for index, ((label, side), cell_w) in enumerate(zip(labels, (half_w, width - half_w - 3))):
                 active = self.active_side == side
                 header.extend(StyledLine(' {}{}'.format(label, ' ◂ comments' if active else ''),
                                          'col_active' if active else 'col').fit(cell_w))
-                if side == 'workspace':
+                if index == 0:
                     header.add(' │ ', 'border')
             lines.append(header.fit(width))
         else:
@@ -6229,8 +6584,12 @@ class TuiState:
     def _header_line(self, width):
         line = StyledLine(' staged TUI ', 'header_title')
         mode = 'side-by-side' if self.diff_mode == 'side-by-side' else 'unified'
-        line.add(' session {} · branch {} · {} file(s) · {} open comment(s) · {} '.format(
-            self.session.id, self.branch, len(self.file_entries), self.open_comments_count(), mode), 'header')
+        line.add(' session {} · branch {} · {} file(s) · {} open comment(s) · {}{} '.format(
+            self.session.id, self.branch, len(self.file_entries), self.open_comments_count(), mode,
+            ' · reversed' if self.session.reversed else ''), 'header')
+        pinned = session_base(self.session)
+        if pinned:
+            line.add('· base {} ({}) '.format(pinned['ref'], pinned['commit'][:7]), 'header')
         intent = summary_text(self.intent_data.get('text', '')) if self.intent_data.get('text') else ''
         if intent:
             line.add('· intent: ' + intent, 'header_dim')
@@ -6288,6 +6647,9 @@ class TuiState:
         elif hint_set == 'diff' and self._comment_at_cursor() is not None:
             hint_set = 'comment'
         hints = TUI_HINTS[hint_set]
+        if self.session.reversed:  # applying a reversed session undoes its change in the workspace
+            hints = [(combo, desc.replace('apply', 'undo')) if combo in ('a', 'A', '^A') else (combo, desc)
+                     for combo, desc in hints]
         pieces = []
         for combo, desc in hints:
             piece = StyledLine(combo, 'footer_key').add(' ' + desc, 'footer_dim')
@@ -6359,6 +6721,15 @@ def _cached_syntax_spans(text, filename, _cache={}):
     return _cache[key]
 
 
+class _TuiWake(Exception):
+    """Raised by the TUI's signal handler to wake the key wait; never escapes TuiApp."""
+
+
+# Signals the TUI handles itself, so the terminal is always restored: SIGINT (Ctrl-C) cancels or quits;
+# the others leave curses cleanly and are then re-raised with their default action.
+TUI_SIGNALS = ('SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT')
+
+
 class TuiApp:
     """Interactive curses wrapper around `TuiState`."""
 
@@ -6417,6 +6788,43 @@ class TuiApp:
         self.pairs = {}  # (foreground, background) -> colour pair number, or 0 when none is free
         self.has_colors = False
         self.default_colour = -1
+        self.received = []        # signals not yet acted on
+        self.waiting = False      # blocked waiting for a key, where a signal may interrupt
+        self.stop_signal = None   # a terminating signal to re-raise once the terminal is restored
+
+    def _on_signal(self, signum, frame):
+        self.received.append(signum)
+        # Only the key wait is interrupted; during an action (an apply, say) the signal waits for it to finish.
+        if self.waiting:
+            raise _TuiWake()
+
+    # Key reads fail only when interrupted; this many failures in a row means input is gone for good.
+    MAX_READ_FAILURES = 100
+
+    @staticmethod
+    def _terminal_alive():
+        """Whether stdin is still a usable terminal. A closed terminal window revokes it, often without a
+        SIGHUP reaching the TUI, and every key read then fails at once."""
+        try:
+            import termios
+        except ImportError:
+            return True
+        try:
+            termios.tcgetattr(sys.stdin.fileno())
+            return True
+        except (termios.error, OSError, ValueError):
+            return False
+
+    def _take_signals(self):
+        """Act on signals received since the last check. Returns True when the TUI should stop."""
+        while self.received:
+            signum = self.received.pop(0)
+            if signum == signal.SIGINT:
+                self.state.interrupt()
+            else:
+                self.stop_signal = signum
+                return True
+        return self.state.should_quit
 
     def run(self):
         if curses is None:
@@ -6429,7 +6837,20 @@ class TuiApp:
             locale.setlocale(locale.LC_ALL, '')
         except Exception:
             pass
-        curses.wrapper(self._curses_main)
+        previous = {}
+        for name in TUI_SIGNALS:
+            signum = getattr(signal, name, None)
+            if signum is None:
+                continue
+            try:
+                previous[signum] = signal.signal(signum, self._on_signal)
+            except (ValueError, OSError):  # not the main thread, or not supported here
+                pass
+        try:
+            curses.wrapper(self._curses_main)
+        finally:
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
         return self.state
 
     def _init_colors(self):
@@ -6524,16 +6945,28 @@ class TuiApp:
             pass
         stdscr.keypad(True)
         self._init_colors()
-        while not self.state.should_quit:
+        failures = 0
+        while not self._take_signals():
             height, width = stdscr.getmaxyx()
             frame = self.state.render_frame(width=width, height=height)
             self._draw(stdscr, frame, self.state.frame_styles, width, height)
             try:
+                self.waiting = True
+                if self.received:   # arrived while drawing
+                    continue
                 key = stdscr.get_wch()
-            except curses.error:
+            except _TuiWake:
                 continue
-            except KeyboardInterrupt:
-                break
+            except curses.error:
+                failures += 1
+                if failures >= self.MAX_READ_FAILURES or not self._terminal_alive():
+                    # The terminal is gone: stop as a hangup would, instead of retrying forever.
+                    self.stop_signal = getattr(signal, 'SIGHUP', None)
+                    break
+                continue
+            finally:
+                self.waiting = False
+            failures = 0
             self.state.handle_key(key)
 
 
@@ -6564,13 +6997,22 @@ def run_tui(ctx, session, target=None):
     """Entry point for `staged tui` and `staged diff --tui`."""
     offer_highlighting_install()
     prefs = load_tui_prefs()
-    state = TuiState(session, target_file=target, ctx=ctx, prefs=prefs)
+    state = TuiState(session, target_file=target, ctx=ctx, prefs=prefs, left=getattr(getattr(ctx, 'args', None), 'left', None))
     initial = state.view_prefs()
-    TuiApp(state).run()
+    app = TuiApp(state)
+    app.run()
     save_tui_prefs(state.view_prefs(), prefs, initial)
-    if state.comments_added_count > 0:
+    stop = getattr(app, 'stop_signal', None)
+    if state.comments_added_count > 0 and stop != getattr(signal, 'SIGHUP', None):  # after a hangup no one reads it
         print('Saved {} feedback comment(s). Tell your agent: "Check staged feedback"'.format(
             state.comments_added_count))
+    if stop is not None:
+        # The terminal is restored; end the way the signal would have, so callers see the usual status.
+        sys.stdout.flush()
+        if stop == getattr(signal, 'SIGQUIT', None):
+            sys.exit(128 + stop)   # its default action dumps core, which crash reporters flag
+        signal.signal(stop, signal.SIG_DFL)
+        os.kill(os.getpid(), stop)
     return state
 
 
@@ -7312,10 +7754,10 @@ def validate_file_range_args(parser, args):
 
 COMMON_DESTS = ('tool', 'session', 'root', 'shell', 'verbose')
 COMMAND_GROUPS = [
-    ('Sessions', ('init', 'use', 'migrate')),
+    ('Sessions', ('init', 'use', 'reset-base', 'migrate')),
     ('Proposal files', ('read', 'write', 'create', 'copy', 'rename', 'delete', 'path', 'open')),
     ('Notes for reviewers', ('summarize', 'intent', 'feedback')),
-    ('Review', ('diff', 'tui')),
+    ('Review', ('diff', 'tui', 'compose')),
     ('Validation', ('fmt', 'check', 'exec', 'sandbox', 'link')),
     ('Apply and discard', ('apply', 'undo', 'clean')),
     ('Setup', ('set', 'set-tool', 'install-skill', 'install-completion', 'install-launcher', 'install-highlighting',
@@ -7377,8 +7819,13 @@ MANUAL = {
                'see_also': ['summarize', 'init']},
     'init': {'name': 'create a session for this workspace and select it',
              'more': ['Records the workspace and the current Git branch, and binds the session to this shell. '
-                      'Running init with an existing ID reuses that session.'],
-             'examples': [('staged init "$CONVERSATION_ID" --json --intent "Fix empty input." --ref PR-42', None)],
+                      'Running init with an existing ID reuses that session.',
+                      '--reverse makes a session for reviewing a change that is already in the workspace: staged files '
+                      'hold the code from before it, and diff, tui, the overview and line counts show the change from '
+                      'staging to the workspace. Applying a reversed session undoes its change in the workspace, so '
+                      'apply asks first.'],
+             'examples': [('staged init "$CONVERSATION_ID" --json --intent "Fix empty input." --ref PR-42', None),
+                          ('staged init pr42-1-schema --reverse --intent "Add the orders.status column."', None)],
              'see_also': ['use', 'intent']},
     'diff': {'name': 'review proposed files in your editor, or apply or clean them',
              'more': ['Without -f or --all, diff prints the overview. -a applies the selection, -c discards it, '
@@ -7432,13 +7879,37 @@ MANUAL = {
                      'does: every file the session touches, now or later, records its contents at that revision '
                      'as the baseline. staged apply then merges the session\'s changes since the revision into the '
                      'workspace, keeping workspace edits made since. The base is saved with the session, not the '
-                     'shell; run it again to move it.'],
-            'see_also': ['apply']},
+                     'shell; run it again to move it, or run staged reset-base to remove it.'],
+            'see_also': ['reset-base', 'apply']},
+    'reset-base': {'name': 'remove the base pinned with use --base',
+                   'more': ['Removes the base pinned with staged use --base. Every file the session touches records '
+                            'the current workspace as its baseline again, as in a session created now without a '
+                            'base, so applies no longer merge against the revision. Without a pinned base it '
+                            'changes nothing and says so. In staged tui, U does the same after asking.'],
+                   'examples': [('staged reset-base', None), ('staged reset-base -s 4f2a --json', None)],
+                   'see_also': ['use', 'apply']},
     'set': {'name': 'set persistent preferences'},
     'set-tool': {'name': 'register a custom editor by command templates',
                  'examples': [('staged set-tool meld --name Meld --diff-cmd "meld {orig} {staged}" --open-cmd "meld {staged}"', None)]},
     'migrate': {'name': 'copy proposals between sessions, refusing stale conflicts'},
-    'install-skill': {'name': 'install the /stage skill for an agent harness'},
+    'compose': {'name': 'check that reversed sessions split one change cleanly',
+                'more': ['Each reversed session (staged init --reverse) stages the workspace without one part of a '
+                         'change. compose undoes every part at once and reports lines that two sessions change '
+                         '(OVERLAP), or that two sessions change the same way (TWICE).',
+                         'With --base, a directory holding the code from before the change, or --base-rev, a git '
+                         'revision, it also reports files whose combined result differs from the base (MISMATCH) and '
+                         'changed files no session has (MISSING). --base skips version control directories and '
+                         'dependency and build trees such as node_modules. It exits 1 when there is a problem.'],
+                'examples': [('staged compose pr42-', None), ('staged compose --base ../app-main', None),
+                             ('staged compose --base-rev origin/main --json', None)],
+                'see_also': ['init']},
+    'install-skill': {'name': 'install the /stage and /unstage skills for an agent harness',
+                      'more': ['/stage prepares proposals outside the working tree; /unstage splits an existing '
+                               'change, such as a pull or merge request, into one session per intent for review. '
+                               'Both are installed unless --skill names one. --target-dir is the directory that '
+                               'holds one SKILL.md, so it installs /stage unless --skill unstage is given.'],
+                      'examples': [('staged install-skill --tool claudecode', None),
+                                   ('staged install-skill --tool vscode --skill unstage --target-dir ~/skills/unstage', None)]},
     'install-completion': {'name': 'install shell completions for bash, zsh or PowerShell'},
     'install-launcher': {'name': 'install the standalone Windows command launcher'},
     'install-highlighting': {'name': 'install pygments so staged tui can highlight syntax',
@@ -7483,6 +7954,8 @@ def _action_token(action, short=True):
     if not action.option_strings:
         if action.nargs == argparse.REMAINDER:
             return _arg_name(action) + ' ...'
+        if action.nargs == '*':
+            return '[{} ...]'.format(_arg_name(action))
         return '[{}]'.format(_arg_name(action)) if action.nargs == '?' else _arg_name(action)
     flags = sorted(action.option_strings, key=len)
     flag = flags[0] if short else flags[-1]
@@ -7762,7 +8235,7 @@ COMMON_OPTION_COMMANDS = {
     'shell': ('init', 'install-completion'),
     'verbose': ('diff',),
 }
-NO_SESSION_COMMANDS = ('init', 'clean', 'set', 'set-tool', 'install-skill', 'install-completion',
+NO_SESSION_COMMANDS = ('init', 'clean', 'compose', 'set', 'set-tool', 'install-skill', 'install-completion',
                        'install-launcher', 'install-highlighting', 'uninstall')
 NO_ROOT_COMMANDS = ('set-tool', 'install-completion', 'install-launcher', 'install-highlighting', 'uninstall', 'set')
 # Proposal-only commands accept --meta with -f so agents can use one syntax everywhere; it changes nothing.
@@ -7875,7 +8348,9 @@ def make_parser():
         'set': 'Set persistent preferences.',
         'set-tool': 'Register a custom editor using argument templates.',
         'migrate': 'Copy proposals between sessions, checking for stale conflicts.',
-        'install-skill': 'Install /stage for an agent harness.',
+        'compose': 'Check that reversed sessions split one change cleanly.',
+        'reset-base': 'Remove the base pinned with use --base.',
+        'install-skill': 'Install /stage and /unstage for an agent harness.',
         'install-completion': 'Install shell completions for bash, zsh, or powershell.',
         'install-launcher': 'Install the standalone Windows command launcher (PATH unchanged).',
         'install-highlighting': 'Install pygments for syntax highlighting in staged tui.',
@@ -7954,10 +8429,13 @@ def make_parser():
                    help='record the original request when creating or reusing the session')
     p.add_argument('--ref', action='append', metavar='REF', help='with --intent, a related PR/MR/issue reference; repeatable')
     p.add_argument('--json', action='store_true', help='print machine-readable session paths')
+    p.add_argument('-r', '--reverse', action='store_true',
+                   help='stage the code from before a change already in the workspace, so reviews show that change')
     p = command_parsers['diff']
     p.add_argument('-a', '--apply', action='store_true', help='apply proposed changes before any requested clean')
     p.add_argument('-c', '--clean', action='store_true', help='clean proposed changes; with --apply, clean only after apply succeeds')
     p.add_argument('--tui', action='store_true', help='open the built-in 2-pane interactive terminal diff viewer')
+    add_left_option(p)
     comparison = p.add_mutually_exclusive_group()
     comparison.add_argument('--between', nargs=2, metavar=('SESSION1', 'SESSION2'), help='compare proposed files in two sessions')
     comparison.add_argument('--compare-session', help='compare the active session with another session')
@@ -8056,6 +8534,14 @@ def make_parser():
     p.add_argument('--name', required=True, help='display name for the editor')
     p.add_argument('--diff-cmd', required=True, help='diff command template with {orig} and {staged} placeholders')
     p.add_argument('--open-cmd', required=True, help='open command template with a {staged} placeholder')
+    p = command_parsers['reset-base']
+    p.add_argument('--json', action='store_true', help='print the removed base and the number of baselines reset')
+    p = command_parsers['compose']
+    p.add_argument('ids', nargs='*', metavar='id', help='session IDs or prefixes (default: every reversed session here)')
+    group = p.add_mutually_exclusive_group()
+    group.add_argument('--base', metavar='DIR', help='directory with the code from before the change')
+    group.add_argument('--base-rev', metavar='REV', help='git revision with the code from before the change')
+    p.add_argument('--json', action='store_true', help='print the sessions, problems and result as JSON')
     p = command_parsers['migrate']
     p.add_argument('--from', dest='source', required=True, help='source session ID or unique prefix')
     p.add_argument('--to', help='existing session or new session ID')
@@ -8063,6 +8549,9 @@ def make_parser():
     p = command_parsers['install-skill']
     p.add_argument('--default', action='store_true', help='install in the user-level skill directory (default)')
     p.add_argument('--target-dir', help='explicit directory containing the installed SKILL.md')
+    p.add_argument('--skill', action='append', choices=sorted(BUNDLED_SKILLS), metavar='NAME',
+                   help='install only this skill: stage or unstage (repeatable; default: both, '
+                        'or stage with --target-dir)')
     p.add_argument('--configure-sandbox', action='store_true', help='merge staging-root permissions where supported')
     p = command_parsers['uninstall']
     p.add_argument('-y', '--yes', action='store_true', help='confirm uninstall (does not opt into session deletion)')
@@ -8487,12 +8976,14 @@ def uninstall(ctx):
     npm_command = npm_uninstall_command()
     # Recognize legacy default installs; receipts also cover custom paths and old versions.
     files = dict(receipt.get('files', {}))
-    skill_source = REPO_ROOT / 'SKILL.md'
-    if skill_source.is_file():
+    for name, bundled in BUNDLED_SKILLS.items():
+        skill_source = REPO_ROOT / bundled
+        if not skill_source.is_file():
+            continue
         digest = hashlib.sha256(skill_source.read_bytes()).hexdigest()
         for location in ('.cursor/skills', '.claude/skills', '.agents/skills',
                          '.codeium/windsurf/skills', '.gemini/config/skills'):
-            files.setdefault(str(Path(HOME) / location / 'stage/SKILL.md'), digest)
+            files.setdefault(str(Path(HOME) / location / name / 'SKILL.md'), digest)
     for name in ('staged.bash', '_staged', 'staged.ps1'):
         source = REPO_ROOT / 'completions' / name
         if source.is_file():
@@ -8786,6 +9277,12 @@ def main(argv=None):
         offer_launcher_install()
     if args.command == 'init':
         session = init_session(ctx, args.id or args.session or str(uuid.uuid4()))
+        if args.reverse and not session.reversed:
+            if session.paths(fresh=True):
+                raise StagedError('Session {} already has proposals; --reverse would invert them. '
+                                  'Use a new session.'.format(session.id))
+            session.metadata['reverse'] = True
+            save_json(session.directory / 'session.json', session.metadata)
         if args.intent_text is not None:
             update_intent(session, argparse.Namespace(message=args.intent_text, stdin=False, clear=False,
                                                       ref=args.ref, remove_ref=None, json=None, quiet=True))
@@ -8794,7 +9291,7 @@ def main(argv=None):
         save_json(ctx.shell_path, ctx.shell)
         result = {'session': session.id, 'workspace': str(session.workspace), 'staging': str(session.staging),
                   'branch': session.metadata.get('branch'), 'directory': str(session.directory),
-                  'intent': session.intent()}
+                  'reverse': session.reversed, 'intent': session.intent()}
         if args.json:
             print(json.dumps(result))
         else:
@@ -8854,7 +9351,7 @@ def main(argv=None):
         return
     if args.command == 'install-skill':
         tool = ctx.tool()
-        path = tool.install_skill(args.target_dir)
+        installed = tool.install_skill(args.target_dir, args.skill)
         root = ctx.staging_root()
         root.mkdir(parents=True, exist_ok=True)
         if args.configure_sandbox:
@@ -8871,7 +9368,8 @@ def main(argv=None):
             if brain_dir not in roots:
                 roots.append(brain_dir)
         save_json(GLOBAL_STATE_FILE, ctx.global_state)
-        print('Installed /stage: {}'.format(path))
+        for name, path in installed:
+            print('Installed /{}: {}'.format(name, path))
         print('Staging root: {}. Skill installation alone does not grant filesystem permissions.'.format(root))
         return
     if args.command == 'install-completion':
@@ -8880,6 +9378,10 @@ def main(argv=None):
     if args.command == 'migrate':
         migrate(ctx)
         return
+    if args.command == 'compose':
+        if not compose_sessions(ctx, args.ids, args.base, args.base_rev, args.json)['ok']:
+            sys.exit(1)
+        return
     if args.command == 'diff' and (args.between or args.compare_session):
         cross_diff(ctx)
         return
@@ -8887,6 +9389,18 @@ def main(argv=None):
         session = ctx.find_session(args.clean_session, require_workspace=False)
     else:
         session = ctx.active()
+    if args.command == 'reset-base':
+        removed = reset_session_base(session)
+        if args.json:
+            print(json.dumps({'session': session.id, 'removed': removed is not None,
+                              'base': {k: removed[k] for k in ('ref', 'commit')} if removed else None,
+                              'reset': removed['reset'] if removed else 0}))
+        elif removed:
+            print('Session {} no longer merges against {} ({}); {} baseline(s) now record the workspace.'.format(
+                session.id, removed['ref'], removed['commit'][:7], removed['reset']))
+        else:
+            print('Session {} has no pinned base.'.format(session.id))
+        return
     if args.command == 'path':
         print(resolve_location(session, args.file, location_kind(args))[1])
     elif args.command == 'open':

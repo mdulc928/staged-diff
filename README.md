@@ -19,6 +19,7 @@ Let's get to it.
 ## The "Syntax"
 
 - **Agent SKILL:** `/stage` - Informs agent of this workflow
+- **Agent SKILL:** `/unstage` - The reverse: splits a change already in your workspace, such as a checked-out PR/MR, into one reversed session per intent so you can review each flow on its own
 
 - **CLI Tool:** `staged`
   - Tracks an agent's proposed edits in real files outside your working tree.
@@ -98,7 +99,7 @@ It installs pygments for the Python staged runs on (`STAGED_PYTHON` when set). A
 
 ### Install Agent Skill
 
-Install the `/stage` skill into your AI agent harness (e.g. Cursor, Antigravity, Claude Code, Windsurf, Codex, Zed):
+Install the `/stage` and `/unstage` skills into your AI agent harness (e.g. Cursor, Antigravity, Claude Code, Windsurf, Codex, Zed):
 
 ```bash
 # Example with Cursor:

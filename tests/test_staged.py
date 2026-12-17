@@ -1411,13 +1411,102 @@ class CLI(unittest.TestCase):
         for tool, path in [('cursor', '.cursor/skills'), ('codex', '.agents/skills'),
                            ('claudecode', '.claude/skills'), ('windsurf', '.codeium/windsurf/skills'),
                            ('antigravity', '.gemini/config/skills'), ('zed', '.agents/skills')]:
-            self.run_cli('install-skill', '--tool', tool)
+            result = self.run_cli('install-skill', '--tool', tool)
             self.assertTrue((self.home / path / 'stage/SKILL.md').is_file())
+            self.assertEqual((self.home / path / 'unstage/SKILL.md').read_bytes(),
+                             (SCRIPT.parent / 'UNSTAGE.md').read_bytes())
+            self.assertIn('Installed /unstage: ', result.stdout)
         state = json.loads((self.config / 'state.json').read_text())
         self.assertIn(str(self.home / '.gemini/antigravity/brain'), state.get('session_roots', []))
         self.run_cli('install-skill', '--tool', 'vscode', ok=False)
         self.run_cli('install-skill', '--tool', 'vscode', '--target-dir', str(self.home / 'custom/stage'))
         self.assertTrue((self.home / 'custom/stage/SKILL.md').is_file())
+        self.assertFalse((self.home / 'custom/unstage').exists())
+
+    def test_reversed_session_reviews_the_change_already_in_the_workspace(self):
+        (self.repo / 'existing.txt').write_bytes(b'one\nTWO\nthree\n')
+        (self.repo / 'added.txt').write_bytes(b'new\n')
+        result = json.loads(self.run_cli('init', 'rev', '-r', '--json').stdout)
+        self.assertTrue(result['reverse'])
+        staging = Path(result['staging'])
+        (staging / 'existing.txt').write_bytes(b'one\ntwo\nthree\n')   # before the change
+        (staging / 'gone.txt').write_bytes(b'old\n')                     # the change deleted it
+        self.run_cli('delete', '-f', 'added.txt', '--workspace')          # the change added it
+        overview = json.loads(self.run_cli('--json').stdout)
+        self.assertTrue(overview['reverse'])
+        files = {f['path']: f for f in overview['files']}
+        self.assertEqual({p: f['status'] for p, f in files.items()},
+                         {'existing.txt': 'MODIFIED', 'gone.txt': 'DELETED', 'added.txt': 'NEW FILE'})
+        self.assertEqual((files['added.txt']['added'], files['added.txt']['removed']), (1, 0))
+        self.assertEqual((files['gone.txt']['added'], files['gone.txt']['removed']), (0, 1))
+        self.assertIn('Direction:', self.run_cli().stdout)
+        self.assertIn('reversed', self.run_cli('--sessions').stdout)
+        # Diffs run from the staged copy to the workspace, unless --left says otherwise.
+        diff = self.run_cli('diff', '-f', 'existing.txt').stdout
+        self.assertIn('-two', diff)
+        self.assertIn('+TWO', diff)
+        flipped = self.run_cli('diff', '-f', 'existing.txt', '--left', 'workspace').stdout
+        self.assertIn('-TWO', flipped)
+        # Applying undoes the change in the workspace, so it asks first.
+        refused = self.run_cli('apply', '-f', 'existing.txt', ok=False)
+        self.assertIn('undoes its change', refused.stderr)
+        self.assertEqual((self.repo / 'existing.txt').read_bytes(), b'one\nTWO\nthree\n')
+        self.run_cli('apply', '-f', 'existing.txt', '--yes')
+        self.assertEqual((self.repo / 'existing.txt').read_bytes(), b'one\ntwo\nthree\n')
+        self.run_cli('undo', '--yes')
+        self.assertEqual((self.repo / 'existing.txt').read_bytes(), b'one\nTWO\nthree\n')
+
+    def test_reverse_refuses_a_session_with_proposals(self):
+        self.propose()
+        result = self.run_cli('init', 'session-a', '--reverse', ok=False)
+        self.assertIn('already has proposals', result.stderr)
+        self.assertNotIn('reverse', json.loads((self.root / 'session-a/session.json').read_text()))
+
+    def test_compose_checks_that_reversed_sessions_split_one_change(self):
+        (self.repo / 'existing.txt').write_bytes(b'one\ntwo\nthree\n')
+        self.git('commit', '-qam', 'three lines')
+        base = self.base / 'before'
+        base.mkdir()
+        (base / 'existing.txt').write_bytes(b'one\ntwo\nthree\n')
+        # The change: ONE and THREE, plus a new file.
+        (self.repo / 'existing.txt').write_bytes(b'ONE\ntwo\nTHREE\n')
+        (self.repo / 'added.txt').write_bytes(b'new\n')
+        first = Path(json.loads(self.run_cli('init', 'pr-1', '-r', '--json').stdout)['staging'])
+        (first / 'existing.txt').write_bytes(b'one\ntwo\nTHREE\n')
+        second = Path(json.loads(self.run_cli('init', 'pr-2', '-r', '--json').stdout)['staging'])
+        (second / 'existing.txt').write_bytes(b'ONE\ntwo\nthree\n')
+        self.run_cli('delete', '-f', 'added.txt', '--workspace')
+        self.propose('plain', 'existing.txt', 'unrelated\n')   # not reversed: ignored
+        self.assertIn('no two sessions touch the same lines', self.run_cli('compose').stdout)
+        for args in (('--base', str(base)), ('--base-rev', 'HEAD')):
+            result = json.loads(self.run_cli('compose', '--json', *args).stdout)
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(result['sessions'], ['pr-1', 'pr-2'])
+        only_first = json.loads(self.run_cli('compose', 'pr-1', '--base-rev', 'HEAD', '--json', ok=False).stdout)
+        self.assertEqual(sorted((p['kind'], p['path']) for p in only_first['problems']),
+                         [('MISMATCH', 'existing.txt'), ('MISSING', 'added.txt')])
+        (second / 'existing.txt').write_bytes(b'uno\ntwo\nthree\n')   # line 1 differs from pr-1's undo
+        result = self.run_cli('compose', ok=False)
+        self.assertIn('OVERLAP', result.stdout)
+        (second / 'existing.txt').write_bytes(b'one\ntwo\nthree\n')   # undoes both parts
+        result = json.loads(self.run_cli('compose', '--json', ok=False).stdout)
+        self.assertEqual([(p['kind'], p['sessions']) for p in result['problems']], [('TWICE', ['pr-1', 'pr-2'])])
+        self.run_cli('compose', 'nothing-', ok=False)
+
+    def test_skill_selection(self):
+        self.run_cli('install-skill', '--tool', 'codex', '--skill', 'unstage')
+        self.assertTrue((self.home / '.agents/skills/unstage/SKILL.md').is_file())
+        self.assertFalse((self.home / '.agents/skills/stage').exists())
+        custom = self.home / 'custom/unstage'
+        self.run_cli('install-skill', '--tool', 'vscode', '--skill', 'unstage', '--target-dir', str(custom))
+        self.assertEqual((custom / 'SKILL.md').read_bytes(), (SCRIPT.parent / 'UNSTAGE.md').read_bytes())
+        result = self.run_cli('install-skill', '--tool', 'vscode', '--skill', 'stage', '--skill', 'unstage',
+                              '--target-dir', str(self.home / 'both'), ok=False)
+        self.assertIn('--target-dir holds one skill', result.stderr)
+        self.run_cli('install-skill', '--skill', 'restage', ok=False)
+        self.run_cli('uninstall', '-y', '--keep-sessions')
+        self.assertFalse((self.home / '.agents/skills/unstage/SKILL.md').exists())
+        self.assertFalse((custom / 'SKILL.md').exists())
 
     def test_cursor_sandbox_merge_preserves_existing_config(self):
         path = self.home / '.cursor/sandbox.json'
@@ -2329,6 +2418,32 @@ source "$1"
         self.assertEqual((self.repo / 'sub/direct.txt').read_text(), 'P\nq\nR\n')
         self.assertEqual((self.repo / 'fresh.txt').read_text(), 'fresh\n')
 
+    def test_reset_base_unpins_and_rebases_on_the_workspace(self):
+        (self.repo / 'multi.txt').write_text('a\nb\nc\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'base')
+        first = self.git('rev-parse', 'HEAD').stdout.strip()
+        (self.repo / 'multi.txt').write_text('a\nb\nC\n')
+        self.git('commit', '-qam', 'later')
+        self.init('session-a')
+        self.assertIn('has no pinned base', self.run_cli('reset-base').stdout)
+        self.assertEqual(json.loads(self.run_cli('reset-base', '--json').stdout),
+                         {'session': 'session-a', 'removed': False, 'base': None, 'reset': 0})
+        self.run_cli('write', '-f', 'multi.txt', '--text', 'A\nb\nc\n')
+        self.run_cli('use', '--base', first)
+        self.run_cli('use', '--reset-base', ok=False)   # a command of its own, not an option of use
+        self.assertIn('Base:', self.run_cli().stdout)
+        out = self.run_cli('reset-base', '-s', 'session-a').stdout
+        self.assertIn('Session session-a no longer merges against {} ({}); 1 baseline(s) now record the workspace.'
+                      .format(first, first[:7]), out)
+        self.assertNotIn('base', json.loads((self.root / 'session-a/session.json').read_text()))
+        self.assertIsNone(json.loads(self.run_cli('--json').stdout)['base'])
+        self.assertNotIn('Base:', self.run_cli().stdout)
+        # The baseline is the workspace again, so the apply copies the proposal instead of merging.
+        applied = json.loads(self.run_cli('apply', '--all', '-y', '--json').stdout)['applied']
+        self.assertEqual(applied, [{'path': 'multi.txt', 'status': 'APPLIED'}])
+        self.assertEqual((self.repo / 'multi.txt').read_text(), 'A\nb\nc\n')
+
     def test_use_base_errors_leave_binding_and_base_alone(self):
         self.propose('one')
         self.propose('two')
@@ -3125,6 +3240,7 @@ class FakeSession:
 
     intent = staged.Session.intent
     save_intent = staged.Session.save_intent
+    reversed = staged.Session.reversed
 
     def refresh_index(self):
         pass
@@ -4122,6 +4238,165 @@ class TestTuiAndFeedback(unittest.TestCase):
         self.assertIsNone(state.pending_confirm)
         self.assertIn('no workspace file', state.status_message)
 
+    def test_u_unpins_the_session_base_after_asking(self):
+        state = staged.TuiState(self.session, target_file='src/example.py')
+        state.handle_key('U')
+        self.assertEqual(state.status_message, 'Session sess-1 has no pinned base.')
+        self.session.metadata['base'] = {'ref': 'main', 'commit': 'abcdef1234567', 'set_at': 0}
+        (self.session.directory / 'session.json').write_text(json.dumps(self.session.metadata))
+        self.assertIn('base main (abcdef1)', '\n'.join(state.render_frame(width=200, height=30)))
+        state.handle_key('U')
+        self.assertIn('Unpin base main (abcdef1)?', state.pending_confirm['question'])
+        state.handle_key('y')
+        self.assertIn('No longer merging against main (abcdef1)', state.status_message)
+        self.assertNotIn('base', self.session.metadata)
+        self.assertNotIn('base', json.loads((self.session.directory / 'session.json').read_text()))
+        self.assertNotIn('base main', '\n'.join(state.render_frame(width=200, height=30)))
+
+    def test_ctrl_a_applies_every_pending_file_in_one_undoable_step(self):
+        state = staged.TuiState(self.session, target_file='src/example.py')
+        self.assertIn('^A apply all', '\n'.join(state.render_frame(width=200, height=30)))
+        state.handle_key('\x01')
+        self.assertIn('Apply all 2 pending file(s)', state.pending_confirm['question'])
+        self.assertNotIn('42', (self.workspace / 'src/example.py').read_text(encoding='utf-8'))
+        state.handle_key('y')
+        self.assertIn('Applied 2 file(s)', state.status_message)
+        self.assertIn('value = x + 42', (self.workspace / 'src/example.py').read_text(encoding='utf-8'))
+        self.assertTrue((self.workspace / 'src/new_mod.py').is_file())
+        self.assertEqual(len(staged.list_backups(self.session)), 1)
+        state.handle_key('\x01')
+        self.assertEqual(state.status_message, 'Nothing left to apply.')
+        self.assertIsNone(state.pending_confirm)
+
+    def test_ctrl_a_in_a_reversed_session_says_it_undoes_the_change(self):
+        self.session.metadata['reverse'] = True
+        state = staged.TuiState(self.session, target_file='src/example.py')
+        self.assertIn('^A undo all', '\n'.join(state.render_frame(width=200, height=30)))
+        state.handle_key('\x01')
+        self.assertIn('Undo the change in all 2 pending file(s)', state.pending_confirm['question'])
+        state.handle_key('n')
+        self.assertEqual(state.status_message, 'Cancelled.')
+
+    def test_tui_signals_wait_for_actions_and_ctrl_c_cancels_first(self):
+        import signal
+        state = staged.TuiState(self.session, target_file='src/example.py')
+        app = staged.TuiApp(state)
+        # Outside the key wait (during an action) a signal is only recorded, never raised mid-way.
+        app._on_signal(signal.SIGINT, None)
+        self.assertEqual(app.received, [signal.SIGINT])
+        app.received.clear()
+        app.waiting = True
+        with self.assertRaises(staged._TuiWake):
+            app._on_signal(signal.SIGINT, None)
+        app.waiting = False
+        # Ctrl-C first cancels a pending question, then quits.
+        state.handle_key('A')
+        self.assertIsNotNone(state.pending_confirm)
+        self.assertFalse(app._take_signals())
+        self.assertIsNone(state.pending_confirm)
+        self.assertEqual(state.status_message, 'Cancelled.')
+        app.received.append(signal.SIGINT)
+        self.assertTrue(app._take_signals())
+        self.assertIsNone(app.stop_signal)
+        # It also drops a comment being typed instead of quitting.
+        state.should_quit = False
+        state.handle_key('c')
+        state.handle_key('x')
+        app.received.append(signal.SIGINT)
+        self.assertFalse(app._take_signals())
+        self.assertFalse(state.input_mode)
+        # A terminating signal stops the TUI and is kept to re-raise after the terminal is restored.
+        app.received.append(signal.SIGTERM)
+        self.assertTrue(app._take_signals())
+        self.assertEqual(app.stop_signal, signal.SIGTERM)
+
+    @unittest.skipIf(os.name == 'nt' or not hasattr(os, 'openpty'), 'Requires a POSIX pseudo-terminal')
+    def test_tui_restores_the_terminal_on_hangup_and_ctrl_c(self):
+        import select
+        import signal
+        import termios
+        workspace = self.tmp / 'pty-ws'
+        workspace.mkdir()
+        (workspace / 'f.txt').write_text('a\nb\n')
+        env = dict(os.environ, TERM='xterm-256color', STAGED_ROOT=str(self.tmp / 'pty-root'),
+                   STAGED_SHELL_ID='pty-test', STAGED_TOOL='cli', STAGED_NO_PROMPT='1',
+                   HOME=str(self.tmp / 'pty-home'), XDG_CONFIG_HOME=str(self.tmp / 'pty-home/.config'))
+        subprocess.run([sys.executable, str(SCRIPT), 'init', 'p'], cwd=workspace, env=env, check=True,
+                       capture_output=True)
+        subprocess.run([sys.executable, str(SCRIPT), 'write', '-f', 'f.txt', '--text', 'a\nB\n'], cwd=workspace,
+                       env=env, check=True, capture_output=True)
+        for signum, expected in ((signal.SIGHUP, -signal.SIGHUP), (signal.SIGINT, 0)):
+            master, slave = os.openpty()
+            self.addCleanup(os.close, master)
+            self.addCleanup(os.close, slave)
+            echo = lambda: bool(termios.tcgetattr(slave)[3] & termios.ECHO)
+            self.assertTrue(echo())
+            child = subprocess.Popen([sys.executable, str(SCRIPT), 'tui'], cwd=workspace, env=env,
+                                     stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+            self.addCleanup(lambda c=child: c.poll() is None and (c.kill(), c.wait()))
+
+            def drain(until, seconds=15):
+                # Keep reading, or the TUI blocks writing to a full pty.
+                out, deadline = b'', time.time() + seconds
+                while not until(out) and time.time() < deadline:
+                    if select.select([master], [], [], 0.05)[0]:
+                        try:
+                            out += os.read(master, 65536)
+                        except OSError:
+                            break
+                return out
+            drain(lambda out: b'\x1b[?1049h' in out and b'staged TUI' in out)   # drawn in the alternate screen
+            self.assertFalse(echo())
+            child.send_signal(signum)
+            drain(lambda out: child.poll() is not None)
+            self.assertEqual(child.poll(), expected)
+            self.assertTrue(echo(), 'terminal left without echo after ' + signal.Signals(signum).name)
+        # A terminal that disappears without a hangup (a closed window) must not leave the TUI spinning.
+        master, slave = os.openpty()
+        child = subprocess.Popen([sys.executable, str(SCRIPT), 'tui'], cwd=workspace, env=env,
+                                 stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        self.addCleanup(lambda c=child: c.poll() is None and (c.kill(), c.wait()))
+        os.close(slave)
+        out, deadline = b'', time.time() + 15
+        while b'staged TUI' not in out and time.time() < deadline:
+            if select.select([master], [], [], 0.05)[0]:
+                out += os.read(master, 65536)
+        os.close(master)
+        self.assertEqual(child.wait(timeout=15), -signal.SIGHUP)
+
+    def test_reversed_session_draws_the_staged_copy_as_the_old_side(self):
+        self.session.metadata['reverse'] = True
+        state = staged.TuiState(self.session, target_file='src/example.py')
+
+        def frame_text():
+            return '\n'.join(getattr(line, 'text', line) for line in state.render_frame(width=140, height=30))
+        text = frame_text()
+        self.assertLess(text.index('Staged · before the change'), text.index('Workspace · with the change'))
+        self.assertRegex(text, r'- +return "new"')   # staged lines are the old side
+        self.assertRegex(text, r'\+ +return "old"')
+        self.assertIn('undo hunk', text)
+        self.assertEqual(state.active_side, 'workspace')   # comments target the change under review
+        self.assertEqual(state._key_side('['), 'side_staged')
+        # s swaps the columns; the old and new sides stay as they are.
+        state.handle_key('s')
+        text = frame_text()
+        self.assertLess(text.index('Workspace · with the change'), text.index('Staged · before the change'))
+        self.assertRegex(text, r'- +return "new"')
+        self.assertEqual(state._key_side('['), 'side_workspace')
+        # Unified: the old (staged) lines of a hunk come first.
+        state.diff_mode = 'unified'
+        state.rebuild_diff_rows()
+        kinds = [row['kind'] for row in state.rows if row.get('hunk_index') == state.rows[-1].get('hunk_index')]
+        self.assertEqual(kinds[:2], ['insert', 'delete'])
+        self.assertRegex(frame_text(), r'- +return "new"')
+
+    def test_left_option_places_the_staged_copy_in_a_normal_session(self):
+        state = staged.TuiState(self.session, target_file='src/example.py', left='staged')
+        text = '\n'.join(getattr(line, 'text', line) for line in state.render_frame(width=140, height=30))
+        self.assertLess(text.index('Staged Proposal'), text.index('Workspace Original'))
+        self.assertRegex(text, r'\+ +return "new"')
+        self.assertIn('apply hunk', text)
+
     def test_splice_chosen_lines_follows_the_diff_layout(self):
         splice = staged.splice_chosen_lines
         ws, proposal = 'x\na\nb\ny\n', 'x\nA\nB\ny\n'
@@ -4130,6 +4405,9 @@ class TestTuiAndFeedback(unittest.TestCase):
         # Unified, removed lines come before added ones: adding only the + lines keeps the old ones above them.
         self.assertEqual(splice(ws, proposal, [('staged', 2), ('staged', 3)], 'unified'), ('x\na\nb\nA\nB\ny\n', 2))
         self.assertEqual(splice(ws, proposal, [('workspace', 3)], 'unified'), ('x\na\ny\n', 1))
+        # A reversed session's unified view shows the staged lines first, and the splice follows it.
+        self.assertEqual(splice(ws, proposal, [('staged', 2), ('staged', 3)], 'unified-staged-first'),
+                         ('x\nA\nB\na\nb\ny\n', 2))
         # Pulling reverts the chosen lines of the proposal instead.
         self.assertEqual(splice(ws, proposal, [('workspace', 2), ('staged', 2)], into='staging'),
                          ('x\na\nB\ny\n', 2))

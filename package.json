@@ -10,6 +10,7 @@
     "staged",
     "bin/staged.cjs",
     "SKILL.md",
+    "UNSTAGE.md",
     "SPEC.md",
     "README.md",
     "GUIDE.md",
