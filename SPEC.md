@@ -313,6 +313,12 @@ If a query matches multiple files at any step, resolution halts and outputs all 
 - Each pull records a backup with `"target": "staging"` in `backup.json`; `staged undo` restores the staged file from it, guarding against staged edits made after the pull. Backups without a target restore the workspace, as before.
 - Refuses proposed deletions and new files (no workspace file to pull). Hunk pulls need UTF-8 text and keep each line's terminator. A file pull that would change nothing records no backup.
 
+### TUI Line Apply and Pull (`v` … `a` / `o`)
+
+- With a `v` selection in the diff, `a` applies and `o` pulls only the changed lines in the selected rows, folded rows included, instead of the hunk at the cursor. Unchanged lines in the selection are ignored; a selection with no changed lines does nothing. `A`, `O` and the file list still act on the whole file.
+- Applying removes the selected workspace lines and adds the selected staged lines; unselected removals stay in the workspace and unselected additions stay only proposed. Pulling does the reverse to the staged file. Within a hunk, lines keep the order the diff shows them in: row by row side by side, removed lines before added ones in the unified view.
+- The same checks, backups and `staged undo` as hunk applies and pulls apply (in place only, UTF-8 text, line terminators kept). The selection is refused, changing nothing, when either file differs from the lines the diff was drawn from.
+
 ### Clean Guarantees
 
 - `clean` operations **never** modify or revert workspace files.

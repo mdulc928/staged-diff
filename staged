@@ -4534,24 +4534,39 @@ def _join_line_pieces(pieces):
     return ''.join(out)
 
 
-def apply_hunk(session, rel_path, hunk_index=0, ctx=None):
-    """Apply one diff hunk of a staged file to the workspace, recording a backup for `staged undo`."""
+def _partial_apply_texts(session, rel_path, ctx, part='a single hunk', noun='Hunk apply'):
+    """Check that part of `rel_path` can be applied in place: (dest_file, staged_file, orig_raw, staged_raw)."""
     safe_path(session.staging, rel_path)
     if rel_path in session.deletions:
-        raise StagedError('Cannot apply a single hunk of a full-file deletion; apply the file instead.')
+        raise StagedError('Cannot apply {} of a full-file deletion; apply the file instead.'.format(part))
     staged_file = safe_path(session.staging, rel_path)
     if not staged_file.is_file():
         raise StagedError('Missing staged file: {}'.format(rel_path))
     dest_file = safe_path(session.workspace, rel_path)
     if session.original(rel_path) != dest_file:
-        raise StagedError('Hunks apply in place only; apply the whole file for a rename: ' + rel_path)
+        raise StagedError('{} apply in place only; apply the whole file for a rename: {}'.format(
+            'Hunks' if part == 'a single hunk' else 'Selected lines', rel_path))
     guard_apply(_TuiApplyContext(ctx), session)
     try:
         orig_raw = dest_file.read_bytes().decode('utf-8') if dest_file.is_file() else ''
         staged_raw = staged_file.read_bytes().decode('utf-8')
     except UnicodeDecodeError:
-        raise StagedError('Hunk apply needs UTF-8 text; apply the whole file instead: ' + rel_path) from None
+        raise StagedError('{} needs UTF-8 text; apply the whole file instead: {}'.format(noun, rel_path)) from None
+    return dest_file, staged_file, orig_raw, staged_raw
 
+
+def _write_applied(session, rel_path, dest_file, staged_file, content):
+    """Write a partially applied workspace file, recording a backup for `staged undo`."""
+    backup_id, bdir, entries = begin_backup(session, [rel_path])
+    mode = file_mode(dest_file) if dest_file.is_file() else file_mode(staged_file)
+    write_bytes_atomic(dest_file, content.encode('utf-8'), mode=mode)
+    finish_backup(session, backup_id, bdir, entries)
+    session.refresh_index()
+
+
+def apply_hunk(session, rel_path, hunk_index=0, ctx=None):
+    """Apply one diff hunk of a staged file to the workspace, recording a backup for `staged undo`."""
+    dest_file, staged_file, orig_raw, staged_raw = _partial_apply_texts(session, rel_path, ctx)
     hunks = compute_diff_hunks(orig_raw.splitlines(), staged_raw.splitlines())
     if not hunks:
         return False
@@ -4564,12 +4579,65 @@ def apply_hunk(session, rel_path, hunk_index=0, ctx=None):
     content = _join_line_pieces(orig_keep[:hunk['orig_start']]
                                 + staged_keep[hunk['staged_start']:hunk['staged_end']]
                                 + orig_keep[hunk['orig_end']:])
-    backup_id, bdir, entries = begin_backup(session, [rel_path])
-    mode = file_mode(dest_file) if dest_file.is_file() else file_mode(staged_file)
-    write_bytes_atomic(dest_file, content.encode('utf-8'), mode=mode)
-    finish_backup(session, backup_id, bdir, entries)
-    session.refresh_index()
+    _write_applied(session, rel_path, dest_file, staged_file, content)
     return True
+
+
+def splice_chosen_lines(orig_raw, staged_raw, lines, layout='side-by-side', into='workspace'):
+    """Take only the chosen changed lines across from one side of a diff to the other.
+
+    `lines` holds ('workspace' | 'staged', 1-based line number) pairs; lines outside the diff's hunks are
+    ignored. Applying (into='workspace') rebuilds the workspace text, dropping the chosen workspace lines and
+    adding the chosen staged ones; pulling (into='staging') rebuilds the staged text the other way round.
+    Within a hunk the result keeps the order the diff shows: row by row side by side, or removed lines
+    before added ones in the unified view. Returns (content, number of chosen changed lines)."""
+    orig_keep = orig_raw.splitlines(keepends=True)
+    staged_keep = staged_raw.splitlines(keepends=True)
+    chosen = set(lines)
+    applying = into == 'workspace'
+    base_side, base_keep = ('workspace', orig_keep) if applying else ('staged', staged_keep)
+    out = []
+    count = 0
+    done = 0  # lines of the rebuilt side already copied
+    for hunk in compute_diff_hunks(orig_raw.splitlines(), staged_raw.splitlines()):
+        start, end = (hunk['orig_start'], hunk['orig_end']) if applying else (hunk['staged_start'], hunk['staged_end'])
+        out.extend(base_keep[done:start])
+        done = end
+        left = [('workspace', n) for n in range(hunk['orig_start'], hunk['orig_end'])]
+        right = [('staged', n) for n in range(hunk['staged_start'], hunk['staged_end'])]
+        if layout == 'unified':
+            order = left + right
+        else:
+            order = [item for k in range(max(len(left), len(right))) for item in left[k:k + 1] + right[k:k + 1]]
+        for side, n in order:
+            picked = (side, n + 1) in chosen
+            count += picked
+            # A line of the side being rebuilt stays unless chosen; a line of the other side comes only if chosen.
+            if picked != (side == base_side):
+                out.append((orig_keep if side == 'workspace' else staged_keep)[n])
+    out.extend(base_keep[done:])
+    return _join_line_pieces(out), count
+
+
+def _check_drawn(rel_path, orig_raw, staged_raw, drawn):
+    """Refuse a line selection made on a diff that no longer matches the files on disk."""
+    if drawn is not None and tuple(drawn) != (orig_raw.splitlines(), staged_raw.splitlines()):
+        raise StagedError('{} changed since the diff was drawn; press R to reload and select again.'.format(rel_path))
+
+
+def apply_lines(session, rel_path, lines, layout='side-by-side', ctx=None, drawn=None):
+    """Apply only the chosen changed lines of a staged file to the workspace, recording a backup for `staged undo`.
+
+    See splice_chosen_lines for `lines` and `layout`. `drawn`, the (workspace, staged) lines the selection was
+    made on, refuses the apply when either file has changed since. Returns the number of lines applied."""
+    dest_file, staged_file, orig_raw, staged_raw = _partial_apply_texts(
+        session, rel_path, ctx, part='selected lines', noun='Line apply')
+    _check_drawn(rel_path, orig_raw, staged_raw, drawn)
+    content, count = splice_chosen_lines(orig_raw, staged_raw, lines, layout, into='workspace')
+    if not count:
+        return 0
+    _write_applied(session, rel_path, dest_file, staged_file, content)
+    return count
 
 
 def apply_file_from_tui(session, rel_path, ctx=None):
@@ -4599,16 +4667,29 @@ def pull_sources(session, rel_path):
     return staged_file, source
 
 
-def pull_hunk(session, rel_path, hunk_index=0):
-    """Replace one diff hunk of a staged file with the workspace side, recording a backup for `staged undo`.
-
-    The inverse of apply_hunk: the workspace is never touched."""
+def _pull_texts(session, rel_path, noun='Hunk pull'):
+    """The staged file and both sides' text, for a partial pull into staging."""
     staged_file, source = pull_sources(session, rel_path)
     try:
         orig_raw = source.read_bytes().decode('utf-8')
         staged_raw = staged_file.read_bytes().decode('utf-8')
     except UnicodeDecodeError:
-        raise StagedError('Hunk pull needs UTF-8 text; pull the whole file instead: ' + rel_path) from None
+        raise StagedError('{} needs UTF-8 text; pull the whole file instead: {}'.format(noun, rel_path)) from None
+    return staged_file, orig_raw, staged_raw
+
+
+def _write_pulled(session, rel_path, staged_file, content):
+    backup_id, bdir, entries = begin_backup(session, [rel_path], target='staging')
+    write_bytes_atomic(staged_file, content.encode('utf-8'), mode=file_mode(staged_file))
+    finish_backup(session, backup_id, bdir, entries, target='staging')
+    session.refresh_index()
+
+
+def pull_hunk(session, rel_path, hunk_index=0):
+    """Replace one diff hunk of a staged file with the workspace side, recording a backup for `staged undo`.
+
+    The inverse of apply_hunk: the workspace is never touched."""
+    staged_file, orig_raw, staged_raw = _pull_texts(session, rel_path)
     hunks = compute_diff_hunks(orig_raw.splitlines(), staged_raw.splitlines())
     if not hunks:
         return False
@@ -4620,11 +4701,20 @@ def pull_hunk(session, rel_path, hunk_index=0):
     content = _join_line_pieces(staged_keep[:hunk['staged_start']]
                                 + orig_keep[hunk['orig_start']:hunk['orig_end']]
                                 + staged_keep[hunk['staged_end']:])
-    backup_id, bdir, entries = begin_backup(session, [rel_path], target='staging')
-    write_bytes_atomic(staged_file, content.encode('utf-8'), mode=file_mode(staged_file))
-    finish_backup(session, backup_id, bdir, entries, target='staging')
-    session.refresh_index()
+    _write_pulled(session, rel_path, staged_file, content)
     return True
+
+
+def pull_lines(session, rel_path, lines, layout='side-by-side', drawn=None):
+    """Revert only the chosen changed lines of a staged file to the workspace side, recording a backup for
+    `staged undo`. The inverse of apply_lines: the workspace is never touched. Returns the number of lines pulled."""
+    staged_file, orig_raw, staged_raw = _pull_texts(session, rel_path, noun='Line pull')
+    _check_drawn(rel_path, orig_raw, staged_raw, drawn)
+    content, count = splice_chosen_lines(orig_raw, staged_raw, lines, layout, into='staging')
+    if not count:
+        return 0
+    _write_pulled(session, rel_path, staged_file, content)
+    return count
 
 
 def pull_file(session, rel_path):
@@ -4687,8 +4777,10 @@ TUI_KEYS = [
     ]),
     ('APPLY TO WORKSPACE / PULL INTO SESSION', [
         ('a', 'Apply the hunk at the cursor (the whole file from the file list); asks first'),
+        ('v ... a', 'Apply only the changed lines in the selection; asks first'),
         ('A', 'Apply the whole current file; asks first'),
         ('o', 'Pull the workspace side of the hunk at the cursor into the session (the whole file from the file list); asks first'),
+        ('v ... o', 'Pull only the changed lines in the selection into the session; asks first'),
         ('O', 'Replace the whole current proposal with the workspace copy; asks first'),
         ('', 'Applies and pulls keep a backup: run staged undo to roll back the latest one'),
     ]),
@@ -4705,6 +4797,8 @@ TUI_HINTS = {
               ('B', 'full width'), ('a', 'apply file'), ('o', 'pull file'), ('Tab', 'diff'), ('q', 'quit')],
     'diff': [('?', 'all keys'), ('j/k', 'line'), ('n/p', 'hunk'), ('J/K', 'file'), ('v', 'select'),
              ('c', 'comment'), ('a', 'apply hunk'), ('o', 'pull hunk'), ('z', 'fold'), ('Tab', 'files'), ('q', 'quit')],
+    'select': [('?', 'all keys'), ('j/k', 'extend'), ('c', 'comment'), ('a', 'apply lines'), ('o', 'pull lines'),
+               ('z', 'fold'), ('v/Esc', 'clear'), ('q', 'quit')],
     'comment': [('?', 'all keys'), ('e', 'edit comment'), ('r', 'resolve/reopen'), ('x', 'delete comment'),
                 ('j/k', 'line'), ('c', 'comment'), ('Tab', 'files'), ('q', 'quit')],
     'help': [('j/k', 'scroll'), ('Ctrl-d/u', 'page'), ('g/G', 'top/bottom'), ('i', 'info'), ('?/Esc', 'close')],
@@ -4897,6 +4991,7 @@ class TuiState:
         self.file_entries = []
         self.rows = []
         self.hunks = []
+        self.drawn_lines = None  # (workspace, staged) lines of the current diff, as read from disk
         self.feedback_data = {'version': FEEDBACK_VERSION, 'comments': []}
         self.summaries_data = {'session': '', 'files': {}}
         self.intent_data = {'text': '', 'refs': []}
@@ -5009,10 +5104,14 @@ class TuiState:
             anchor = set(row_line_keys(self.rows[self.cursor_row]))
         if not rel:
             self.rows, self.hunks, self.cursor_row = [], [], 0
+            self.drawn_lines = None
             return
+        # The lines the diff is drawn from, so a line apply or pull can tell when a file changed since.
+        self.drawn_lines = (read_side_lines(self.session, rel, side='workspace'),
+                            read_side_lines(self.session, rel, side='staged'))
         # Expand tabs so terminal columns match character offsets.
-        orig_lines = [line.expandtabs(4) for line in read_side_lines(self.session, rel, side='workspace')]
-        staged_lines = [line.expandtabs(4) for line in read_side_lines(self.session, rel, side='staged')]
+        orig_lines = [line.expandtabs(4) for line in self.drawn_lines[0]]
+        staged_lines = [line.expandtabs(4) for line in self.drawn_lines[1]]
         build = build_side_by_side_rows if self.diff_mode == 'side-by-side' else build_unified_rows
         self.rows, self.hunks = build(orig_lines, staged_lines)
         self.file_all_changed = not any(row['kind'] == 'equal' for row in self.rows)
@@ -5225,6 +5324,14 @@ class TuiState:
             if lineno is not None and c['start_line'] <= lineno <= c['end_line']:
                 matched.append(c)
         return matched
+
+    def selected_changed_lines(self):
+        """The changed (side, line) pairs in the v selection, folded rows included."""
+        lo_row, hi_row = self._selected_row_bounds()
+        ranges = {'workspace': [(h['orig_start'], h['orig_end']) for h in self.hunks],
+                  'staged': [(h['staged_start'], h['staged_end']) for h in self.hunks]}
+        return sorted({(side, n) for row in self.rows[lo_row:hi_row + 1] for side, n in row_line_keys(row)
+                       if any(start < n <= end for start, end in ranges[side])})
 
     def current_hunk_index(self):
         if not self.rows or not self.hunks:
@@ -5549,7 +5656,7 @@ class TuiState:
         if self.visual_anchor_row is None:
             self.visual_anchor_row = self.cursor_row
             side, s_line, e_line, _, _ = self.current_selection_range()
-            self.set_status('Selecting from {} {}. Move with j/k, then c to comment.'.format(
+            self.set_status('Selecting from {} {}. Move with j/k, then c to comment, a to apply or o to pull.'.format(
                 side, format_line_range(s_line, e_line)))
         else:
             self.visual_anchor_row = None
@@ -5648,6 +5755,8 @@ class TuiState:
         if key == 'A' or self.focus_pane == 'files' or rel in self.session.deletions:
             verb = 'Delete' if rel in self.session.deletions else 'Apply'
             return self._ask('apply_file', '{} {} in the workspace?{}'.format(verb, rel, drift), rel=rel)
+        if self.visual_anchor_row is not None:
+            return self._ask_lines('apply_lines', 'Apply {} to the workspace?' + drift, rel)
         hunk_idx = self.current_hunk_index()
         if hunk_idx is None:
             self.set_status('No hunk to apply in {}.'.format(rel))
@@ -5667,12 +5776,25 @@ class TuiState:
         pull_sources(self.session, rel)  # refuse deletions and new files before asking
         if key == 'O' or self.focus_pane == 'files':
             return self._ask('pull_file', 'Replace the proposal for {} with the workspace copy?'.format(rel), rel=rel)
+        if self.visual_anchor_row is not None:
+            return self._ask_lines('pull_lines', 'Pull {} from the workspace into the session?', rel)
         hunk_idx = self.current_hunk_index()
         if hunk_idx is None:
             self.set_status('No hunk to pull in {}.'.format(rel))
             return 'noop'
         return self._ask('pull_hunk', 'Pull hunk {}/{} of {} from the workspace into the session?'.format(
             hunk_idx + 1, len(self.hunks), rel), rel=rel, hunk=hunk_idx)
+
+    def _ask_lines(self, action, question, rel):
+        """Ask to apply or pull only the changed lines in the v selection."""
+        lines = self.selected_changed_lines()
+        if not lines:
+            self.set_status('No changed lines in the selection.')
+            return 'noop'
+        added = sum(side == 'staged' for side, _ in lines)
+        what = 'the selected lines (+{} -{}) of {}'.format(added, len(lines) - added, rel)
+        return self._ask(action, question.format(what), rel=rel, lines=lines, layout=self.diff_mode,
+                         drawn=self.drawn_lines, what=what)
 
     def _key_yank(self, key):
         ok, tool_name = copy_to_clipboard(format_feedback_prompt(self.session, only_open=True),
@@ -5702,6 +5824,17 @@ class TuiState:
             apply_hunk(self.session, pending['rel'], pending['hunk'], ctx=self.ctx)
             self.refresh_inventory()
             self.set_status('Applied hunk {} of {}. Undo with staged undo.'.format(pending['hunk'] + 1, pending['rel']))
+        elif action in ('apply_lines', 'pull_lines'):
+            if action == 'apply_lines':
+                apply_lines(self.session, pending['rel'], pending['lines'], pending['layout'],
+                            ctx=self.ctx, drawn=pending['drawn'])
+            else:
+                pull_lines(self.session, pending['rel'], pending['lines'], pending['layout'], drawn=pending['drawn'])
+            self.visual_anchor_row = None
+            self.refresh_inventory()
+            self.set_status('{} {}{}. Undo with staged undo.'.format(
+                'Applied' if action == 'apply_lines' else 'Pulled', pending['what'],
+                '' if action == 'apply_lines' else ' into the session'))
         elif action == 'apply_file':
             status = apply_file_from_tui(self.session, pending['rel'], ctx=self.ctx)
             self.refresh_inventory()
@@ -6150,7 +6283,9 @@ class TuiState:
         usable = width - 1  # the bottom-right cell cannot be drawn
         status_style = 'error' if self.status_is_error else 'footer'
         hint_set = self.panel or self.focus_pane
-        if hint_set == 'diff' and self.visual_anchor_row is None and self._comment_at_cursor() is not None:
+        if hint_set == 'diff' and self.visual_anchor_row is not None:
+            hint_set = 'select'
+        elif hint_set == 'diff' and self._comment_at_cursor() is not None:
             hint_set = 'comment'
         hints = TUI_HINTS[hint_set]
         pieces = []

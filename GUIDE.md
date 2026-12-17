@@ -572,11 +572,14 @@ The TUI remembers your view between runs: the tree or status-grouped file list (
 | `a` | Apply the hunk at the cursor (in the file list: the whole file); asks first |
 | `A` | Apply the whole current file; asks first |
 | `o` | Pull the workspace side of the hunk at the cursor into the session (in the file list: the whole file); asks first |
+| `v` … `a` / `o` | Apply or pull only the changed lines in the selection; asks first |
 | `O` | Replace the whole current proposal with its workspace copy; asks first |
 | `?` | Key reference with every key (scroll it with `j`/`k`, `Ctrl-d`/`Ctrl-u`, `g`/`G`) |
 | `q` / `Esc` | Close a panel or clear a selection; `q` quits |
 
 TUI applies use the same safeguards as `staged apply`. Protected branches are refused (use `staged apply --force` from the shell when you mean it). Branch drift is named in the confirmation prompt. File applies use the 3-way merge and conflict checks, and every apply, including a single hunk, records a backup so `staged undo` can roll back the latest one. Hunk applies work in place only: renames, deletions and non-UTF-8 files have to be applied as whole files. Errors appear in the footer instead of closing the TUI.
+
+To take less than a hunk, select lines with `v` and press `a` (or `o` to pull). Only the changed lines in the selection move: in the side-by-side view, selecting a row takes its replacement; in the unified view, you can pick `-` and `+` lines separately, and a `-` line you leave out stays in the workspace. If either file changed on disk since the diff was drawn, the TUI refuses the selection; press `R` and select again.
 
 `o` and `O` run apply the other way, from the workspace into the session, much like vimdiff's `do`. Use them to drop part of a proposal, or to carry edits you made in the workspace into the session before the agent revises it. They change only the staged file. The workspace and the merge baseline stay as they are, so pulls skip the branch checks. Each pull records a backup, so `staged undo` puts the proposal back. Proposed deletions and new files have nothing to pull from; clean those instead. To move whole git changes into a session, use [`staged apply --inverse`](#moving-workspace-changes-into-a-session---inverse).
 

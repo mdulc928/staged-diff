@@ -4122,6 +4122,67 @@ class TestTuiAndFeedback(unittest.TestCase):
         self.assertIsNone(state.pending_confirm)
         self.assertIn('no workspace file', state.status_message)
 
+    def test_splice_chosen_lines_follows_the_diff_layout(self):
+        splice = staged.splice_chosen_lines
+        ws, proposal = 'x\na\nb\ny\n', 'x\nA\nB\ny\n'
+        # Side by side, a row pairs a removed line with its replacement.
+        self.assertEqual(splice(ws, proposal, [('workspace', 2), ('staged', 2)]), ('x\nA\nb\ny\n', 2))
+        # Unified, removed lines come before added ones: adding only the + lines keeps the old ones above them.
+        self.assertEqual(splice(ws, proposal, [('staged', 2), ('staged', 3)], 'unified'), ('x\na\nb\nA\nB\ny\n', 2))
+        self.assertEqual(splice(ws, proposal, [('workspace', 3)], 'unified'), ('x\na\ny\n', 1))
+        # Pulling reverts the chosen lines of the proposal instead.
+        self.assertEqual(splice(ws, proposal, [('workspace', 2), ('staged', 2)], into='staging'),
+                         ('x\na\nB\ny\n', 2))
+        # Unchanged lines are not changes to take.
+        self.assertEqual(splice(ws, proposal, [('workspace', 1), ('staged', 4)]), (ws, 0))
+        # Line endings and a missing final newline survive.
+        self.assertEqual(splice('a\r\nb\r\nc', 'a\r\nB\r\nc\r\nd', [('workspace', 2), ('staged', 2), ('staged', 4)]),
+                         ('a\r\nB\r\nc\r\nd', 3))
+
+    def test_tui_apply_and_pull_only_the_selected_lines(self):
+        (self.workspace / 'lines.txt').write_text('x\na\nb\ny\n', encoding='utf-8')
+        staged_file = self.session.staging / 'lines.txt'
+        staged_file.write_text('x\nA\nB\ny\n', encoding='utf-8')
+        state = staged.TuiState(self.session, target_file='lines.txt')
+        state.render_frame(width=120, height=30)
+        state.focus_pane = 'diff'
+        # A selection of unchanged lines has nothing to apply.
+        state.handle_key('g')
+        state.handle_key('v')
+        self.assertIn('a to apply', state.status_message)
+        self.assertIn('apply lines', '\n'.join(state.render_frame(width=160, height=30)[-2:]))
+        self.assertEqual(state.handle_key('a'), 'noop')
+        self.assertIn('No changed lines', state.status_message)
+        state.handle_key('ESC')
+        # Select the a/A row only and apply it: b stays.
+        state.handle_key('n')
+        state.handle_key('v')
+        self.assertEqual(state.handle_key('a'), 'confirm_apply_lines')
+        self.assertIn('Apply the selected lines (+1 -1) of lines.txt to the workspace?', state.status_message)
+        self.assertEqual(state.handle_key('y'), 'apply_lines')
+        self.assertEqual((self.workspace / 'lines.txt').read_text(encoding='utf-8'), 'x\nA\nb\ny\n')
+        self.assertIn('Applied the selected lines (+1 -1) of lines.txt.', state.status_message)
+        self.assertIsNone(state.visual_anchor_row)
+        self.assertTrue(staged.list_backups(self.session))
+        # Pull the remaining B back to b in the proposal; the workspace is left alone.
+        state.handle_key('n')
+        state.handle_key('v')
+        self.assertEqual(state.handle_key('o'), 'confirm_pull_lines')
+        self.assertEqual(state.handle_key('y'), 'pull_lines')
+        self.assertEqual(staged_file.read_text(encoding='utf-8'), 'x\nA\nb\ny\n')
+        self.assertIn('Pulled the selected lines (+1 -1) of lines.txt into the session.', state.status_message)
+        self.assertEqual((self.workspace / 'lines.txt').read_text(encoding='utf-8'), 'x\nA\nb\ny\n')
+        # A selection made before a file changed on disk is refused rather than applied to other lines.
+        staged_file.write_text('x\nA\nB\ny\n', encoding='utf-8')
+        state.handle_key('R')
+        state.handle_key('n')
+        state.handle_key('v')
+        state.handle_key('a')
+        (self.workspace / 'lines.txt').write_text('new\nx\nA\nb\ny\n', encoding='utf-8')
+        self.assertEqual(state.handle_key('y'), 'error')
+        self.assertIn('changed since the diff was drawn', state.status_message)
+        self.assertEqual((self.workspace / 'lines.txt').read_text(encoding='utf-8'), 'new\nx\nA\nb\ny\n')
+
 
 class SafetyDummyContext:
     def __init__(self, workspace, staging_root, **kwargs):
