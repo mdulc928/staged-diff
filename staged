@@ -993,7 +993,7 @@ def overview_data(ctx, session):
                       'added': stats[0], 'removed': stats[1]})
     return {'session': session.id, 'workspace': str(session.workspace), 'staging': str(session.staging),
             'tool': ctx.tool().id, 'branch': branch, 'origin_branch': session.metadata.get('branch'),
-            'intent': session.intent(), 'summary': summaries['session'], 'files': files}
+            'base': session_base(session), 'intent': session.intent(), 'summary': summaries['session'], 'files': files}
 
 
 def overview(ctx, session, as_json=False):
@@ -1003,10 +1003,13 @@ def overview(ctx, session, as_json=False):
         return
     branch = get_git_branch(session.workspace)
     protected = ctx.setting('branch_protection', True) and is_branch_protected(branch, ctx.setting('protected_branches', DEFAULT_PROTECTED_BRANCHES))
+    pinned = session_base(session)
     for line in label_lines([('Repository', str(session.workspace)), ('Session', session.id, '36'),
                              ('Tool', ctx.tool().name, '36'),
-                             ('Branch', branch or '(not a Git repository)', '31' if protected else '32'),
-                             ('Staging', str(session.staging))]):
+                             ('Branch', branch or '(not a Git repository)', '31' if protected else '32')]
+                            + ([('Base', '{} ({})'.format(pinned['ref'], pinned['commit'][:7]))]
+                               if pinned else [])
+                            + [('Staging', str(session.staging))]):
         print(line)
     print(flush=True)
     summaries = session.summaries() if ctx.args.verbose else None
@@ -1247,6 +1250,13 @@ def record_base_snapshot(session, workspace_rel, reset=False):
         else:
             return existing_entry
 
+    # A session pinned to a git base (staged use --base) takes first-touch baselines from it.
+    pinned = None if reset else session_base(session)
+    if pinned is not None:
+        found = git_revision_file(session.workspace, pinned['commit'], workspace_rel)
+        if found is not None:
+            return record_base_snapshot_bytes(session, workspace_rel, *found)
+
     now = time.time()
     if ws_file.is_file():
         copy_atomic(ws_file, base_file)
@@ -1449,6 +1459,11 @@ def plan_apply_changes(ctx, session, paths):
     """Inspect all paths before mutating the workspace."""
     force = bool(getattr(ctx.args, 'force', False))
     no_merge = bool(getattr(ctx.args, 'no_merge', False))
+    if session_base(session) is not None:
+        # Files written straight into staging have no baseline yet; take it from the pinned base.
+        for rel in paths:
+            for path in dict.fromkeys((session.manifest.get(rel, rel), rel)):
+                record_base_snapshot(session, path)
     base_data = load_base_metadata(session)
     base_files = base_data.get('files', {})
     base_root = base_files_root(session)
@@ -1855,6 +1870,54 @@ def _inverse_entries(workspace, rel, old, base):
         return []
     return [{'rel': rel, 'old': old, 'status': status, 'base_bytes': base_bytes,
              'base_mode': git_checkout_mode(mode) if mode else None}]
+
+
+def git_revision_file(workspace, commit, rel):
+    """Read `rel` at `commit` through git's checkout filters. Returns (bytes, mode), (None, None)
+    when the path does not exist there, or None when it is not a regular file."""
+    listing = git_bytes(workspace, 'ls-tree', '-z', '--full-tree', commit, '--', rel,
+                        env=dict(os.environ, GIT_LITERAL_PATHSPECS='1'))
+    for record in listing.split(b'\0'):
+        info, _, name = record.partition(b'\t')
+        if not record or os.fsdecode(name) != rel:
+            continue
+        mode, _kind, sha = info.decode('ascii').split()
+        if mode not in GIT_REGULAR_MODES:
+            return None
+        return (git_bytes(workspace, 'cat-file', '--filters', '--path=' + rel, sha),
+                git_checkout_mode(mode))
+    return None, None
+
+
+def session_base(session):
+    """The git revision the session's merge baselines come from ({'ref', 'commit'}), if pinned."""
+    base = session.metadata.get('base')
+    return base if isinstance(base, dict) and isinstance(base.get('commit'), str) else None
+
+
+def set_session_base(session, ref):
+    """Pin the session's merge baseline to git revision `ref`, as apply --inverse --keep does.
+
+    Every path the session already touches gets its baseline from `ref` now; paths touched later
+    get it on first touch. Applies then merge the session's changes since `ref` into the workspace
+    rather than overwrite workspace edits made since. Returns (commit, recorded, skipped)."""
+    if not ref or ref.startswith('-'):
+        raise StagedError('Invalid base revision: {!r}'.format(ref))
+    if get_git_root(session.workspace) != session.workspace:
+        raise StagedError('use --base needs a session whose workspace is a git repository root: '
+                          + str(session.workspace))
+    commit = git_output(session.workspace, 'rev-parse', '--verify', '--quiet', ref + '^{commit}')
+    if not commit:
+        raise StagedError('Unknown base revision: ' + ref)
+    rels = set(load_base_metadata(session)['files']) | set(session.paths(fresh=True))
+    rels.update(old for rel, old in session.manifest.items() if rel != '_deletions')
+    found = {rel: git_revision_file(session.workspace, commit, rel) for rel in sorted(rels)}
+    recorded = [rel for rel, item in found.items() if item is not None]
+    for rel in recorded:
+        record_base_snapshot_bytes(session, rel, *found[rel])
+    session.metadata['base'] = {'ref': ref, 'commit': commit, 'set_at': time.time()}
+    save_json(session.directory / 'session.json', session.metadata)
+    return commit, recorded, [rel for rel, item in found.items() if item is None]
 
 
 def prune_empty_parents(path, stop):
@@ -7228,7 +7291,14 @@ MANUAL = {
     'path': {'name': 'print the absolute path of a staged, workspace, metadata or sandbox file'},
     'open': {'name': 'open a staged file or session metadata file in your editor'},
     'use': {'name': 'bind a session or editor to the current shell',
-            'examples': [('staged use 4f2a', None), ('staged use --clear', None)]},
+            'examples': [('staged use 4f2a', None), ('staged use 4f2a --base main', None),
+                         ('staged use --clear', None)],
+            'more': ['--base pins the session\'s merge baseline to a git revision, the way apply --inverse --keep '
+                     'does: every file the session touches, now or later, records its contents at that revision '
+                     'as the baseline. staged apply then merges the session\'s changes since the revision into the '
+                     'workspace, keeping workspace edits made since. The base is saved with the session, not the '
+                     'shell; run it again to move it.'],
+            'see_also': ['apply']},
     'set': {'name': 'set persistent preferences'},
     'set-tool': {'name': 'register a custom editor by command templates',
                  'examples': [('staged set-tool meld --name Meld --diff-cmd "meld {orig} {staged}" --open-cmd "meld {staged}"', None)]},
@@ -7837,6 +7907,8 @@ def make_parser():
     p = command_parsers['use']
     p.add_argument('id', nargs='?', help='session ID or unique prefix to bind to this shell')
     p.add_argument('--clear', action='store_true', help='clear current shell session and tool bindings')
+    p.add_argument('--base', metavar='REF', help='pin the session\'s merge baseline to a git revision, '
+                                                  'like apply --inverse --keep (saved with the session)')
     p = command_parsers['set']
     p.add_argument('--default', action='store_true', help='global preferences (the default)')
     p.add_argument('--repo', action='store_true', help='save in this workspace .staged.json')
@@ -8600,24 +8672,36 @@ def main(argv=None):
             raise StagedError('Choose either --session <id> or a positional session ID.')
         binding = args.session or args.id
         if args.clear:
-            if binding or args.tool:
-                raise StagedError('--clear cannot be combined with a session or tool.')
+            if binding or args.tool or args.base is not None:
+                raise StagedError('--clear cannot be combined with a session, tool or base.')
             if ctx.shell_path.exists():
                 ctx.shell_path.unlink()
             print('Cleared shell binding.')
             return
-        if not binding and not args.tool:
-            raise StagedError('Provide --session <id>, --tool or --clear.')
+        if not binding and not args.tool and args.base is None:
+            raise StagedError('Provide --session <id>, --tool, --base <ref> or --clear.')
+        session = ctx.find_session(binding) if binding else None
+        if args.base is not None:
+            # Pin the base before binding, so a bad revision leaves the shell as it was.
+            session = session or ctx.active()
+            commit, recorded, skipped = set_session_base(session, args.base)
+            for rel in skipped:
+                print('Kept the existing baseline for {}: not a regular file at {}'.format(rel, args.base),
+                      file=sys.stderr)
         if binding:
-            ctx.shell['session'] = ctx.find_session(binding).id
+            ctx.shell['session'] = session.id
             ctx.shell.pop('deleted_session', None)
         if args.tool:
             ctx.shell['tool'] = ctx.tool().id
-        save_json(ctx.shell_path, ctx.shell)
-        print('Bound to this shell:')
-        for line in label_lines([(key.capitalize(), value, '36') for key, value in sorted(ctx.shell.items())
-                                 if key in ('session', 'tool')], NESTED):
-            print(line)
+        if binding or args.tool:
+            save_json(ctx.shell_path, ctx.shell)
+            print('Bound to this shell:')
+            for line in label_lines([(key.capitalize(), value, '36') for key, value in sorted(ctx.shell.items())
+                                     if key in ('session', 'tool')], NESTED):
+                print(line)
+        if args.base is not None:
+            print('Session {} now merges against {} ({}); {} baseline(s) reset.'.format(
+                session.id, args.base, commit[:7], len(recorded)))
         return
     if args.command == 'set':
         set_preferences(ctx)

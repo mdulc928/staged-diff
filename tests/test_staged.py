@@ -2298,6 +2298,51 @@ source "$1"
                       self.run_cli('apply', '-i', '--all', '-y', ok=False).stderr)
         self.assertEqual((self.repo / 'existing.txt').read_text(), conflicted)
 
+    def test_use_base_merges_changes_since_the_base_into_the_workspace(self):
+        (self.repo / 'multi.txt').write_text('a\nb\nc\nd\ne\n')
+        (self.repo / 'sub').mkdir()
+        (self.repo / 'sub/direct.txt').write_text('p\nq\nr\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'base')
+        first = self.git('rev-parse', 'HEAD').stdout.strip()
+        (self.repo / 'multi.txt').write_text('a\nb\nc\nd\nE\n')
+        (self.repo / 'sub/direct.txt').write_text('p\nq\nR\n')
+        self.git('commit', '-qam', 'later')
+        staging = self.init('session-a')
+        # A tool proposes edits made against `first`, though the workspace has moved on since.
+        self.run_cli('write', '-f', 'multi.txt', '--text', 'A\nb\nc\nd\ne\n')
+        out = self.run_cli('use', '--base', first).stdout
+        self.assertIn('Session session-a now merges against {} ({}); 1 baseline(s) reset.'.format(first, first[:7]), out)
+        self.assertNotIn('Bound to this shell', out)
+        self.assertEqual(json.loads((self.root / 'session-a/session.json').read_text())['base']['commit'], first)
+        self.assertRegex(self.run_cli().stdout, r'Base: +{} \({}\)'.format(first, first[:7]))
+        self.assertEqual(json.loads(self.run_cli('--json').stdout)['base']['ref'], first)
+        # Files written straight into staging after the base is pinned get their baseline from it too.
+        (staging / 'sub').mkdir()
+        (staging / 'sub/direct.txt').write_text('P\nq\nr\n')
+        (staging / 'fresh.txt').write_text('fresh\n')
+        applied = json.loads(self.run_cli('apply', '--all', '-y', '--json').stdout)['applied']
+        self.assertEqual(applied, [{'path': 'fresh.txt', 'status': 'APPLIED'},
+                                   {'path': 'multi.txt', 'status': 'MERGED'},
+                                   {'path': 'sub/direct.txt', 'status': 'MERGED'}])
+        self.assertEqual((self.repo / 'multi.txt').read_text(), 'A\nb\nc\nd\nE\n')
+        self.assertEqual((self.repo / 'sub/direct.txt').read_text(), 'P\nq\nR\n')
+        self.assertEqual((self.repo / 'fresh.txt').read_text(), 'fresh\n')
+
+    def test_use_base_errors_leave_binding_and_base_alone(self):
+        self.propose('one')
+        self.propose('two')
+        self.run_cli('use', '--session', 'one')
+        self.assertIn('Unknown base revision: nope', self.run_cli('use', 'two', '--base', 'nope', ok=False).stderr)
+        self.assertIn('one', Path(self.run_cli('path', '-f', 'existing.txt').stdout.strip()).parts)
+        self.assertNotIn('base', json.loads((self.root / 'two/session.json').read_text()))
+        self.assertIn('cannot be combined', self.run_cli('use', '--clear', '--base', 'HEAD', ok=False).stderr)
+        out = self.run_cli('use', 'two', '--base', 'HEAD').stdout
+        self.assertIn('Bound to this shell', out)
+        self.assertIn('Session two now merges against HEAD', out)
+        self.assertIn('two', Path(self.run_cli('path', '-f', 'existing.txt').stdout.strip()).parts)
+        self.assertNotIn('base', json.loads((self.root / 'one/session.json').read_text()))
+
     def test_cli_fmt_check_and_exec(self):
         self.init('session-a')
         (self.repo / 'helper_mod.py').write_text('MULT = 3\n')

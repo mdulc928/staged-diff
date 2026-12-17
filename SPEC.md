@@ -121,6 +121,13 @@ Additional discovery roots are configured via `session_roots`. Discovery is expl
 - Prefix matching resolves exact matches first, then unique prefixes. Ambiguous prefixes list candidate matches and fail safely.
 - Session discovery is strictly scoped to the active repository root.
 
+### Session Base (`use --base`)
+
+- `staged use [<id>] --base <ref>` pins the session's merge baseline to git revision `<ref>`, resolved once to a commit and saved in `session.json` as `base: {ref, commit, set_at}`. It changes the session, not the shell binding; with an ID it also binds that session to the shell.
+- Every path the session already touches (base snapshots, staged files, rename sources, deletions) has its base snapshot reset to its `<ref>` contents through git's checkout filters, absent when the path does not exist there. Paths that are not regular files at `<ref>` keep their existing snapshot, with a note.
+- While a base is pinned, first-touch snapshots come from the pinned commit instead of the workspace, and `apply` records missing snapshots from it before planning, so files written directly into staging merge against it too. Snapshots reset after an apply or undo still record the workspace.
+- Requires a session whose workspace is a git repository root. An unknown or invalid revision fails without changing the session or the shell binding. `--base` cannot be combined with `--clear`.
+
 ---
 
 ## 4. Commands and Observable Behavior

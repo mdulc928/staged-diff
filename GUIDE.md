@@ -372,6 +372,19 @@ staged use --clear                    # Clear session and tool bindings
 - **Prefix matching**: You can pass a unique prefix (e.g., `staged use --session abc`). Ambiguous prefixes list candidate sessions and exit safely.
 - **Repository scoping**: Sessions are strictly scoped to the current repository root.
 
+### Session Base (`--base`)
+
+When a tool writes proposals against a git revision rather than your workspace as it is now (say an agent worked from `main` while you kept committing), pin the session's base to that revision:
+
+```bash
+staged use --base main                # Pin the active session's merge baseline to main
+staged use my-conversation --base main  # Bind the session to this shell and pin its base
+```
+
+- Like [`apply --inverse --keep`](#moving-workspace-changes-into-a-session---inverse), it sets the session's base snapshots to the revision's contents. Files the session touches later, including files written straight into staging, take their baseline from it too.
+- `staged apply` then 3-way merges the session's changes since the revision into the workspace, keeping your edits made since; overlapping edits stop as conflicts.
+- The base is saved with the session, not the shell, and shows as `Base` in `staged`. Run it again to move it.
+
 ---
 
 ### Session Discovery
@@ -720,7 +733,7 @@ staged apply --all                        # Later: bring the changes back
 
 ### Conflict Safety & Automatic 3-Way Merge
 
-- **Base Snapshots**: The first time an existing workspace file is touched by a staging command (`write`, `create`, `copy`, `rename`, `delete --workspace`), `staged` records a base snapshot in `<session>/.base/` and `<session>/.base.json`.
+- **Base Snapshots**: The first time an existing workspace file is touched by a staging command (`write`, `create`, `copy`, `rename`, `delete --workspace`), `staged` records a base snapshot in `<session>/.base/` and `<session>/.base.json`. A session pinned with [`staged use --base <ref>`](#session-base---base) records the file's contents at `<ref>` instead.
 - **Automatic 3-Way Merge**: If you edit a workspace file concurrently after staging begins, `staged apply` detects the drift. If the changes do not overlap with the staged proposal, it automatically performs a clean 3-way merge (`[MERGED]`) using `git merge-file -p` (or pure-Python `difflib.SequenceMatcher` fallback).
 - **Conflict Preflight Guard**: If changes overlap and conflict, `staged apply` halts during preflight before mutating any workspace files, warning you of the conflict. Pass `--force` to overwrite or `--no-merge` to disable automatic merging.
 

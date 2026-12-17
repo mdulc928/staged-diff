@@ -23,6 +23,8 @@ Use the returned paths; do not construct editor-specific storage paths. If the h
 
 Run `staged use --session <id>` to select the session for the current working period. Subsequent commands use that binding until you select another session or run `staged use --clear`; you do not need to repeat `--session` on every command.
 
+If your edits are based on a git revision other than the workspace as it is now (for example, you worked from a checkout of `main` while the user's workspace has moved on), run `staged use --base <ref>` once. Applies then merge your changes since `<ref>` into the workspace instead of overwriting the user's edits made since. The base is saved with the session.
+
 Keep subsequent commands in the same shell. For an agent harness that starts a fresh shell for each tool call, use the same `STAGED_SHELL_ID` environment value across calls, unique to this conversation. If that is unavailable, run `staged use --session <id>` at the start of each new shell before other staged commands. Explicit `STAGED_SESSION` or `--session` overrides the binding.
 
 ## Record the original intent
