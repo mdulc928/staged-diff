@@ -323,13 +323,21 @@ If a query matches multiple files at any step, resolution halts and outputs all 
 ### TUI Signals
 
 - While the TUI runs it handles SIGINT, SIGTERM, SIGHUP and SIGQUIT itself, so the terminal is always restored (echo, line mode, main screen). A signal interrupts only the wait for a key; during an action such as an apply it takes effect once the action finishes.
-- SIGINT (Ctrl-C) cancels a comment being typed or a pending question, like Esc, and otherwise quits with status 0.
+- SIGINT (Ctrl-C) cancels a comment being typed or a pending question, like Esc, and otherwise quits with status 0. While a terminal editor opened with `E` has the screen, SIGINT is left to the editor.
 - SIGTERM and SIGHUP leave curses, save view preferences and are then re-raised with their default action. SIGQUIT exits with status 131 instead of dumping core. Suspend (Ctrl-Z) and resize are left to curses.
 - A terminal that disappears without a SIGHUP (a closed window revokes it) makes every key read fail. The TUI then checks that stdin is still a terminal, and stops as on SIGHUP when it is not, or after 100 failed reads in a row, instead of retrying forever.
 
 ### TUI Base Reset (`U`)
 
 - The TUI header shows a pinned base as `base <ref> (<commit>)`. `U` asks, then does what `staged reset-base` does; without a pinned base it only says so.
+
+### TUI Edit (`E`)
+
+- `E` opens the current file in the session's editor tool (the one `staged open` uses, so `$EDITOR` for `cli`, `codex` and `claudecode`), at the line under the cursor where the editor takes one: `+N` for vi, vim, nvim, nano, emacs and similar; `file:N` for Helix, Zed and Sublime; `-g file:N` for VS Code and its forks; `--line N` for JetBrains IDEs.
+- It edits the side comments target (`[`/`]`): the staged copy in a normal session, the workspace in a reversed one. A proposed deletion has no staged copy to edit.
+- It asks first, naming the copy, the editor and the line (`Edit the staged copy of src/app.py in vim at line 12?`), so a stray keypress opens nothing; only `y` goes ahead.
+- The file is snapshot first; once it changes the snapshot becomes a backup, so `staged undo` restores the file as it was (a staging backup for the staged copy, a workspace backup otherwise). An edit that changes nothing leaves no backup.
+- A terminal editor gets the screen; the TUI waits, then redraws and reloads the diff. While it runs, SIGINT belongs to the editor and the TUI ignores it; other signals still stop the TUI. A windowed editor opens in the background; `R` (or leaving the TUI) records the backup once the edit is saved.
 
 ### TUI Pull (`o` / `O`)
 

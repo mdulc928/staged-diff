@@ -628,7 +628,8 @@ The TUI remembers your view between runs: the tree or status-grouped file list (
 | `A` | Apply the whole current file; asks first |
 | `Ctrl-A` | Apply every pending file at once, like `staged apply --all`; asks first, and one `staged undo` reverts it all |
 | `U` | Unpin the session base, like `staged reset-base`; asks first. The header shows a pinned base. |
-| `Ctrl-C` | Cancel a comment being typed or a pending question; otherwise quit. The terminal is restored on Ctrl-C, hangup and kill signals alike. |
+| `E` | Edit the file in your editor at the cursor line: the side comments target (the staged copy, or the workspace in a reversed session). Asks first, naming the copy, editor and line. A terminal editor (`$EDITOR` with `--tool cli`) takes over the screen until you quit it; a windowed editor (PyCharm, VS Code, Zed, …) opens beside the TUI, and `R` reloads once you have saved. `staged undo` reverts the edit |
+| `Ctrl-C` | Cancel a comment being typed or a pending question; otherwise quit (while `E`'s terminal editor is open, Ctrl-C goes to the editor). The terminal is restored on Ctrl-C, hangup and kill signals alike. |
 | `o` | Pull the workspace side of the hunk at the cursor into the session (in the file list: the whole file); asks first |
 | `v` … `a` / `o` | Apply or pull only the changed lines in the selection; asks first |
 | `O` | Replace the whole current proposal with its workspace copy; asks first |

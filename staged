@@ -717,6 +717,41 @@ for key, name in [('cli', 'Terminal'), ('codex', 'Codex'), ('claudecode', 'Claud
     TOOL_REGISTRY[key] = ToolAdapter(key, name, ['git', 'diff', '--no-index', '{orig}', '{staged}'], editor + ['{staged}'])
 
 
+# How editors take a line number. Matched against the command's file name without extension.
+LINE_PLUS_EDITORS = frozenset({'vi', 'vim', 'nvim', 'nano', 'pico', 'emacs', 'emacsclient', 'micro', 'kak', 'joe',
+                               'ne', 'mg'})                       # editor +N file
+LINE_COLON_EDITORS = frozenset({'hx', 'helix', 'zed', 'subl'})     # editor file:N
+LINE_GOTO_EDITORS = frozenset({'code', 'code-insiders', 'codium', 'cursor', 'windsurf', 'antigravity',
+                               'antigravity-ide'})                # editor -g file:N
+JETBRAINS_EDITORS = ('pycharm', 'idea', 'webstorm', 'goland', 'clion', 'rider', 'phpstorm', 'rubymine',
+                     'rustrover', 'datagrip')                    # editor --line N file
+# Editors that run in the terminal, so the TUI hands them the screen and waits.
+TERMINAL_EDITORS = LINE_PLUS_EDITORS | {'hx', 'helix'}
+TERMINAL_TOOLS = ('cli', 'codex', 'claudecode')
+
+
+def editor_command(tool, path, line=None):
+    """The tool's open command for `path`, at `line` where the editor supports it, and whether the
+    editor runs in the terminal (True) or opens a window of its own (False)."""
+    command = list(tool.get_open_command(path))
+    stem = Path(command[0]).name.lower()
+    for suffix in ('.exe', '.cmd', '.bat', '.sh'):
+        if stem.endswith(suffix):
+            stem = stem[:-len(suffix)]
+    target = str(path)
+    if line and target in command:
+        at = command.index(target)
+        if stem in LINE_PLUS_EDITORS:
+            command[at:at] = ['+{}'.format(line)]
+        elif stem in LINE_COLON_EDITORS:
+            command[at] = '{}:{}'.format(target, line)
+        elif stem in LINE_GOTO_EDITORS:
+            command[at:at + 1] = ['-g', '{}:{}'.format(target, line)]
+        elif any(name in stem for name in JETBRAINS_EDITORS):
+            command[at:at] = ['--line', str(line)]
+    return command, tool.id in TERMINAL_TOOLS or stem in TERMINAL_EDITORS
+
+
 def run_editor(command, terminal=False):
     # Native .exe files need no shell. Batch launchers require cmd.exe on Windows.
     if os.name == 'nt' and command[0].lower().endswith(('.cmd', '.bat')):
@@ -5060,6 +5095,7 @@ TUI_KEYS = [
         ('A', 'Apply the whole current file; asks first'),
         ('Ctrl-A', 'Apply every pending file at once, like staged apply --all; asks first, one staged undo'),
         ('U', 'Unpin the session base, so baselines come from the workspace again; asks first'),
+        ('E', 'Edit the side comments target in your editor, at the cursor line; asks first, staged undo reverts it'),
         ('o', 'Pull the workspace side of the hunk at the cursor into the session (the whole file from the file list); asks first'),
         ('v ... o', 'Pull only the changed lines in the selection into the session; asks first'),
         ('O', 'Replace the whole current proposal with the workspace copy; asks first'),
@@ -5078,7 +5114,8 @@ TUI_HINTS = {
               ('B', 'full width'), ('a', 'apply file'), ('^A', 'apply all'), ('o', 'pull file'), ('Tab', 'diff'),
               ('q', 'quit')],
     'diff': [('?', 'all keys'), ('j/k', 'line'), ('n/p', 'hunk'), ('J/K', 'file'), ('v', 'select'),
-             ('c', 'comment'), ('a', 'apply hunk'), ('^A', 'apply all'), ('o', 'pull hunk'), ('z', 'fold'),
+             ('c', 'comment'), ('E', 'edit'), ('a', 'apply hunk'), ('^A', 'apply all'), ('o', 'pull hunk'),
+             ('z', 'fold'),
              ('Tab', 'files'), ('q', 'quit')],
     'select': [('?', 'all keys'), ('j/k', 'extend'), ('c', 'comment'), ('a', 'apply lines'), ('o', 'pull lines'),
                ('z', 'fold'), ('v/Esc', 'clear'), ('q', 'quit')],
@@ -5224,6 +5261,11 @@ class TuiState:
     def __init__(self, session, target_file=None, ctx=None, clipboard_runner=None, prefs=None, left=None):
         self.session = session
         self.ctx = ctx
+        self.open_edit = None       # an edit in progress: its file, backup and contents hash before
+        self.editor_tool = None     # tests set this; otherwise the session's editor tool (staged open)
+        self.editor_processes = []  # windowed editors launched in the background
+        # Runs a terminal editor with the screen handed over; TuiApp replaces it while curses is active.
+        self.suspend = lambda run: run()
         # Which column the staged copy takes in the side-by-side view (s swaps it). By default the old
         # side is on the left: the workspace, or the staged copy in a reversed session.
         self.staged_left = session.reversed if left is None else left == 'staged'
@@ -5318,6 +5360,10 @@ class TuiState:
 
     def refresh_inventory(self, select_file=None):
         current_path = select_file or self.current_file
+        edit = self.open_edit
+        if edit is not None and self.settle_edit():
+            self.set_status('Picked up your edit to the {} copy of {}. Undo with staged undo.'.format(
+                edit['side'], edit['rel']))
         self.feedback_data = load_feedback(self.session)
         try:
             self.summaries_data = self.session.summaries()
@@ -5872,7 +5918,10 @@ class TuiState:
         return 'toggle_wrap'
 
     def _key_reload(self, key):
+        edit = self.open_edit
         self.refresh_inventory()
+        if edit is not None and self.open_edit is None:   # the reload picked up an edit; say so
+            return 'reload'
         self.set_status('Reloaded {} file(s) from disk.'.format(len(self.file_entries)))
         return 'reload'
 
@@ -6093,6 +6142,102 @@ class TuiState:
         return self._ask('reset_base', 'Unpin base {} ({})? Baselines will come from the workspace again.'.format(
             pinned['ref'], pinned['commit'][:7]))
 
+    def _edit_line(self, side):
+        """The line on `side` at the cursor, or the nearest one above it (below it at the top)."""
+        prefix = 'right' if side == 'staged' else 'left'
+        above = self.rows[:self.cursor_row + 1][::-1]
+        for row in above + self.rows[self.cursor_row + 1:]:
+            if row.get(prefix + '_lineno'):
+                return row[prefix + '_lineno']
+        return 1
+
+    def _key_edit(self, key):
+        """E: open the file on the side comments target in an editor, at the cursor line."""
+        rel = self.current_file
+        if not rel:
+            return 'noop'
+        self.settle_edit(final=True)
+        side = self.active_side
+        if side == 'staged':
+            if rel in self.session.deletions:
+                self.set_status('{} is a proposed deletion: there is no staged copy to edit.'.format(rel))
+                return 'noop'
+            path, target, backup_rel = safe_path(self.session.staging, rel), 'staging', rel
+        else:
+            backup_rel = self.session.manifest.get(rel, rel)
+            path, target = safe_path(self.session.workspace, backup_rel), 'workspace'
+        if not path.is_file():
+            self.set_status('{} has no {} copy to edit.'.format(rel, side))
+            return 'noop'
+        tool = self.editor_tool or (self.ctx.tool() if self.ctx is not None else TOOL_REGISTRY['cli'])
+        line = self._edit_line(side)
+        command, terminal = editor_command(tool, path, line)
+        editor = Path(command[0]).name if terminal else tool.name
+        return self._ask('edit_file', 'Edit the {} copy of {} in {} at line {}?'.format(side, rel, editor, line),
+                         rel=rel, side=side, path=path, target=target, backup_rel=backup_rel, line=line,
+                         command=command, terminal=terminal, tool_name=tool.name)
+
+    def _open_editor(self, rel, side, path, target, backup_rel, line, command, terminal, tool_name):
+        """Open `path` in the editor once E is confirmed; see _key_edit."""
+        if not path.is_file():
+            self.set_status('{} has no {} copy to edit any more.'.format(rel, side))
+            return 'noop'
+        # Snapshot first, so staged undo can bring back the file as it was before the edit.
+        self.open_edit = {'rel': rel, 'side': side, 'path': path, 'target': target, 'sha': file_sha256(path),
+                          'backup': begin_backup(self.session, [backup_rel], target=target)}
+        if not terminal:
+            try:
+                self.editor_processes.append(subprocess.Popen(
+                    command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    start_new_session=True))
+            except OSError as exc:
+                self.settle_edit(final=True)
+                raise StagedError('Could not start {}: {}'.format(tool_name, exc))
+            self.set_status('Opened the {} copy of {} in {} at line {}. Save there, then press R to reload.'.format(
+                side, rel, tool_name, line))
+            return 'edit_file'
+        try:
+            result = self.suspend(lambda: subprocess.run(command))
+        except OSError as exc:
+            self.settle_edit(final=True)
+            raise StagedError('Could not start {}: {}'.format(' '.join(command[:1]), exc))
+        changed = self.settle_edit(final=True)
+        self.refresh_inventory(select_file=rel)
+        self.rebuild_diff_rows(preserve=True)
+        code = getattr(result, 'returncode', 0)
+        if code not in (0, None):
+            try:
+                how = 'was stopped by ' + signal.Signals(-code).name if code < 0 else 'exited with code {}'.format(code)
+            except ValueError:
+                how = 'exited with code {}'.format(code)
+            self.set_status('{} {}; {}.'.format(Path(command[0]).name, how,
+                                                'kept the edits' if changed else 'no changes'), error=True)
+        elif changed:
+            self.set_status('Saved your edit to the {} copy of {}. Undo with staged undo.'.format(side, rel))
+        else:
+            self.set_status('No changes to {}.'.format(rel))
+        return 'edit_file'
+
+    def settle_edit(self, final=False):
+        """Record the backup of an edit once its file has changed. With `final`, also end an edit that
+        changed nothing (its backup is dropped). Returns True when the edit changed the file."""
+        edit = self.open_edit
+        if edit is None:
+            return False
+        current = file_sha256(edit['path']) if edit['path'].is_file() else None
+        backup_id, bdir, entries = edit['backup']
+        if current != edit['sha']:
+            finish_backup(self.session, backup_id, bdir, entries, target=edit['target'])
+            self.open_edit = None
+            return True
+        if final:
+            shutil.rmtree(bdir, ignore_errors=True)
+            root = backups_root(self.session)
+            if root.is_dir() and not any(root.iterdir()):
+                root.rmdir()
+            self.open_edit = None
+        return False
+
     def _key_pull(self, key):
         rel = self.current_file
         if not rel:
@@ -6165,6 +6310,9 @@ class TuiState:
             self.set_status('{} {}{}. Undo with staged undo.'.format(
                 'Applied' if action == 'apply_lines' else 'Pulled', pending['what'],
                 '' if action == 'apply_lines' else ' into the session'))
+        elif action == 'edit_file':
+            return self._open_editor(**{key: pending[key] for key in (
+                'rel', 'side', 'path', 'target', 'backup_rel', 'line', 'command', 'terminal', 'tool_name')})
         elif action == 'reset_base':
             removed = reset_session_base(self.session)
             self.refresh_inventory()
@@ -6272,7 +6420,7 @@ class TuiState:
         'J': _key_file, 'K': _key_file, 'n': _key_hunk, 'p': _key_hunk,
         '[': _key_side, 'LEFT': _key_side, ']': _key_side, 'RIGHT': _key_side,
         'v': _key_visual, ' ': _key_visual, 'w': _key_token, 'c': _key_comment,
-        'e': _key_edit_comment, 'r': _key_resolve, 'x': _key_delete_comment, 'a': _key_apply, 'A': _key_apply, 'CTRL_A': _key_apply_all, 'U': _key_reset_base,
+        'e': _key_edit_comment, 'r': _key_resolve, 'x': _key_delete_comment, 'a': _key_apply, 'A': _key_apply, 'CTRL_A': _key_apply_all, 'U': _key_reset_base, 'E': _key_edit,
         'o': _key_pull, 'O': _key_pull, 'y': _key_yank,
     }
 
@@ -6791,8 +6939,12 @@ class TuiApp:
         self.received = []        # signals not yet acted on
         self.waiting = False      # blocked waiting for a key, where a signal may interrupt
         self.stop_signal = None   # a terminating signal to re-raise once the terminal is restored
+        self.external = False     # a terminal editor has the screen
+        self.stdscr = None
 
     def _on_signal(self, signum, frame):
+        if signum == signal.SIGINT and self.external:
+            return  # Ctrl-C belongs to the editor that has the screen
         self.received.append(signum)
         # Only the key wait is interrupted; during an action (an apply, say) the signal waits for it to finish.
         if self.waiting:
@@ -6814,6 +6966,19 @@ class TuiApp:
             return True
         except (termios.error, OSError, ValueError):
             return False
+
+    def _suspend(self, run):
+        """Hand the terminal to `run` (a terminal editor), then take it back and redraw."""
+        curses.def_prog_mode()
+        curses.endwin()
+        self.external = True
+        try:
+            return run()
+        finally:
+            self.external = False
+            curses.reset_prog_mode()
+            if self.stdscr is not None:
+                self.stdscr.clear()   # repaint everything the editor drew over
 
     def _take_signals(self):
         """Act on signals received since the last check. Returns True when the TUI should stop."""
@@ -6944,6 +7109,8 @@ class TuiApp:
         except curses.error:
             pass
         stdscr.keypad(True)
+        self.stdscr = stdscr
+        self.state.suspend = self._suspend
         self._init_colors()
         failures = 0
         while not self._take_signals():
@@ -7000,7 +7167,10 @@ def run_tui(ctx, session, target=None):
     state = TuiState(session, target_file=target, ctx=ctx, prefs=prefs, left=getattr(getattr(ctx, 'args', None), 'left', None))
     initial = state.view_prefs()
     app = TuiApp(state)
-    app.run()
+    try:
+        app.run()
+    finally:
+        state.settle_edit(final=True)   # keep the undo backup of an edit saved in a windowed editor
     save_tui_prefs(state.view_prefs(), prefs, initial)
     stop = getattr(app, 'stop_signal', None)
     if state.comments_added_count > 0 and stop != getattr(signal, 'SIGHUP', None):  # after a hangup no one reads it

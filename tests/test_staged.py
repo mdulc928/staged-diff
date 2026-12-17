@@ -4238,6 +4238,108 @@ class TestTuiAndFeedback(unittest.TestCase):
         self.assertIsNone(state.pending_confirm)
         self.assertIn('no workspace file', state.status_message)
 
+    class _EditorTool:
+        """Stands in for a ToolAdapter: get_open_command without looking for a real editor."""
+
+        def __init__(self, tool_id, *command, name='Fake'):
+            self.id, self.command, self.name = tool_id, list(command), name
+
+        def get_open_command(self, path):
+            return [str(path) if part == '{staged}' else part for part in self.command]
+
+    def _fake_editor(self, text='# edited\n'):
+        """A command that appends `text` to the file it is given, logging its arguments."""
+        script = self.tmp / 'fake_editor.py'
+        script.write_text('import sys\nopen(sys.argv[-1] + ".args", "w").write(" ".join(sys.argv[1:]))\n'
+                          'open(sys.argv[-1], "a").write({!r})\n'.format(text), encoding='utf-8')
+        return [sys.executable, str(script), '{staged}']
+
+    def test_editor_command_opens_each_editor_at_the_line(self):
+        path = Path('/w/src/a.py')
+        cases = [(('cli', '/usr/bin/vim', '{staged}'), ['/usr/bin/vim', '+7', str(path)], True),
+                 (('x', 'nano', '{staged}'), ['nano', '+7', str(path)], True),
+                 (('x', 'hx', '{staged}'), ['hx', str(path) + ':7'], True),
+                 (('vscode', '/usr/local/bin/code', '-r', '{staged}'), ['/usr/local/bin/code', '-r', '-g', str(path) + ':7'], False),
+                 (('zed', 'zed', '{staged}'), ['zed', str(path) + ':7'], False),
+                 (('pycharm', '/Applications/PyCharm.app/Contents/MacOS/pycharm', '{staged}'),
+                  ['/Applications/PyCharm.app/Contents/MacOS/pycharm', '--line', '7', str(path)], False),
+                 (('x', 'mystery-editor', '{staged}'), ['mystery-editor', str(path)], False)]
+        for spec, command, terminal in cases:
+            self.assertEqual(staged.editor_command(self._EditorTool(*spec), path, 7), (command, terminal), spec)
+
+    def test_e_edits_the_staged_copy_in_a_terminal_editor_and_undo_reverts_it(self):
+        state = staged.TuiState(self.session, target_file='src/example.py')
+        state.editor_tool = self._EditorTool('cli', *self._fake_editor())
+        handed_over = []
+        state.suspend = lambda run: handed_over.append(True) or run()
+        staged_file = self.session.staging / 'src/example.py'
+        before = staged_file.read_text(encoding='utf-8')
+        state.handle_key('E')
+        self.assertEqual(handed_over, [])   # nothing opens before the question is answered
+        self.assertRegex(state.status_message, r'^Edit the staged copy of src/example.py in python\S* at line \d+\?$')
+        state.handle_key('n')
+        self.assertEqual((handed_over, state.status_message), ([], 'Cancelled.'))
+        self.assertEqual(staged.list_backups(self.session), [])
+        state.handle_key('E')
+        state.handle_key('y')
+        self.assertEqual(handed_over, [True])
+        self.assertEqual(staged_file.read_text(encoding='utf-8'), before + '# edited\n')
+        self.assertIn('Saved your edit to the staged copy of src/example.py', state.status_message)
+        self.assertIn('# edited', '\n'.join(state.render_frame(width=140, height=40)))
+        self.assertEqual(len(staged.list_backups(self.session)), 1)
+        undo = argparse.Namespace(args=argparse.Namespace(force=False, yes=True, json=False))
+        with redirect_stdout(io.StringIO()):
+            staged.undo_apply(undo, self.session)
+        self.assertEqual(staged_file.read_text(encoding='utf-8'), before)
+        # An editor that changes nothing leaves no backup behind.
+        state.editor_tool = self._EditorTool('cli', *self._fake_editor(text=''))
+        state.handle_key('E')
+        state.handle_key('y')
+        self.assertEqual(state.status_message, 'No changes to src/example.py.')
+        self.assertEqual(staged.list_backups(self.session), [])
+        self.assertFalse((self.session.directory / '.backups').exists())
+
+    def test_e_targets_the_workspace_in_a_reversed_session_and_refuses_deletions(self):
+        self.session.metadata['reverse'] = True
+        state = staged.TuiState(self.session, target_file='src/example.py')
+        state.editor_tool = self._EditorTool('cli', *self._fake_editor())
+        state.handle_key('E')
+        state.handle_key('y')
+        self.assertTrue((self.workspace / 'src/example.py').read_text(encoding='utf-8').endswith('# edited\n'))
+        self.assertNotIn('# edited', (self.session.staging / 'src/example.py').read_text(encoding='utf-8'))
+        backup = staged.list_backups(self.session)[0]
+        self.assertNotIn('target', json.loads((backup / 'backup.json').read_text()))   # restores the workspace
+        self.session.metadata['reverse'] = False
+        self.session.deletions.append('gone.py')
+        (self.workspace / 'gone.py').write_text('x\n', encoding='utf-8')
+        state = staged.TuiState(self.session, target_file='gone.py')
+        state.handle_key('E')
+        self.assertIn('proposed deletion', state.status_message)
+
+    def test_e_opens_a_windowed_editor_and_r_picks_up_the_saved_edit(self):
+        state = staged.TuiState(self.session, target_file='src/example.py')
+        state.editor_tool = self._EditorTool('gui', *self._fake_editor(), name='Windowed')
+        state.suspend = lambda run: self.fail('a windowed editor must not take over the terminal')
+        state.handle_key('E')
+        state.handle_key('y')
+        self.assertIn('Opened the staged copy of src/example.py in Windowed at line', state.status_message)
+        for process in state.editor_processes:
+            process.wait(timeout=15)
+        self.assertEqual(staged.list_backups(self.session), [])   # recorded once the edit shows up
+        state.handle_key('R')
+        self.assertIn('Picked up your edit to the staged copy of src/example.py', state.status_message)
+        self.assertEqual(len(staged.list_backups(self.session)), 1)
+        self.assertIsNone(state.open_edit)
+
+    def test_ctrl_c_goes_to_a_terminal_editor_not_the_tui(self):
+        import signal
+        app = staged.TuiApp(staged.TuiState(self.session, target_file='src/example.py'))
+        app.external = True
+        app._on_signal(signal.SIGINT, None)
+        self.assertEqual(app.received, [])
+        app._on_signal(signal.SIGTERM, None)   # a termination still counts
+        self.assertEqual(app.received, [signal.SIGTERM])
+
     def test_u_unpins_the_session_base_after_asking(self):
         state = staged.TuiState(self.session, target_file='src/example.py')
         state.handle_key('U')
@@ -4351,6 +4453,33 @@ class TestTuiAndFeedback(unittest.TestCase):
             drain(lambda out: child.poll() is not None)
             self.assertEqual(child.poll(), expected)
             self.assertTrue(echo(), 'terminal left without echo after ' + signal.Signals(signum).name)
+        # E hands the terminal to $EDITOR and takes it back; Ctrl-C meanwhile reaches only the editor.
+        editor = self.tmp / 'pty_editor.py'
+        editor.write_text('import sys, time\nopen(sys.argv[-1], "a").write("edited\\n")\n'
+                          'open(sys.argv[-1] + ".started", "w").close()\ntime.sleep(3)\n', encoding='utf-8')
+        launcher = self.tmp / 'pty_editor.sh'
+        launcher.write_text('#!/bin/sh\nexec "{}" "{}" "$@"\n'.format(sys.executable, editor), encoding='utf-8')
+        launcher.chmod(0o755)
+        staged_copy = self.tmp / 'pty-root/p/staging/f.txt'
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        child = subprocess.Popen([sys.executable, str(SCRIPT), 'tui', '-t', 'cli'], cwd=workspace,
+                                 env=dict(env, EDITOR=str(launcher)), stdin=slave, stdout=slave, stderr=slave,
+                                 start_new_session=True)
+        self.addCleanup(lambda c=child: c.poll() is None and (c.kill(), c.wait()))
+        drain(lambda out: b'staged TUI' in out)
+        os.write(master, b']Ey')   # comments (and edits) on the staged side; y confirms
+        drain(lambda out: Path(str(staged_copy) + '.started').exists())
+        os.killpg(child.pid, signal.SIGINT)   # what Ctrl-C in the editor sends to the whole group
+        out = drain(lambda out: b'kept the edits' in out or child.poll() is not None)
+        self.assertIsNone(child.poll(), 'the TUI quit on a Ctrl-C meant for the editor')
+        self.assertIn(b'pty_editor.sh was stopped by SIGINT; kept the edits', out)   # the editor took the Ctrl-C
+        self.assertTrue(staged_copy.read_text().endswith('edited\n'))
+        os.write(master, b'q')
+        drain(lambda out: child.poll() is not None)
+        self.assertEqual(child.poll(), 0)
+        self.assertTrue(echo())
         # A terminal that disappears without a hangup (a closed window) must not leave the TUI spinning.
         master, slave = os.openpty()
         child = subprocess.Popen([sys.executable, str(SCRIPT), 'tui'], cwd=workspace, env=env,
