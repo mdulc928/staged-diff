@@ -7013,6 +7013,12 @@ class TuiApp:
                 pass
         try:
             curses.wrapper(self._curses_main)
+        except curses.error:
+            # Restoring a terminal that is gone fails on some platforms (Linux: nocbreak() returned ERR);
+            # there is nothing left to restore then.
+            if self._terminal_alive():
+                raise
+            self.stop_signal = self.stop_signal or getattr(signal, 'SIGHUP', None)
         finally:
             for signum, handler in previous.items():
                 signal.signal(signum, handler)
