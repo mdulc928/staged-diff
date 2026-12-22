@@ -50,22 +50,48 @@ function hunkBeside(hunks, side, line, step) {
 }
 
 /**
- * Where a line of the staged file belongs in the workspace file.
+ * Where a line of one side belongs on the other.
  * @param {Hunk[]} hunks
- * @param {number} line 1-based staged line
+ * @param {number} line 1-based
+ * @param {Side} from
  */
-function stagedToWorkspace(hunks, line) {
+function mapLine(hunks, line, from) {
+  const to = from === 'staged' ? 'workspace' : 'staged';
   let shift = 0;
   for (const hunk of hunks) {
-    const staged = extent(hunk, 'staged');
-    if (line < staged.first) break;
-    if (line <= staged.last) {
-      const workspace = extent(hunk, 'workspace');
-      return Math.max(1, Math.min(workspace.first + (line - staged.first), Math.max(workspace.first, workspace.last)));
-    }
-    shift = hunk.workspace_lines.length - hunk.staged_lines.length + (hunk.workspace_start - hunk.staged_start);
+    const [here, there] = [extent(hunk, from), extent(hunk, to)];
+    if (line < here.first) break;
+    if (line <= here.last) return Math.max(1, Math.min(there.first + (line - here.first), Math.max(there.first, there.last)));
+    shift = there.last - here.last;
   }
   return line + shift;
+}
+
+/**
+ * The changed lines a selection on one side stands for, as `staged serve` takes them. Selecting all of a hunk's lines
+ * means the whole hunk; part of them means those lines and the ones beside them, row by row.
+ * @param {Hunk[]} hunks
+ * @param {Side} side
+ * @param {number} start 1-based first selected line
+ * @param {number} end
+ * @returns {[Side, number][]}
+ */
+function selectedLines(hunks, side, start, end) {
+  const other = side === 'staged' ? 'workspace' : 'staged';
+  /** @type {[Side, number][]} */
+  const chosen = [];
+  for (const hunk of hunks) {
+    const [here, there] = [extent(hunk, side), extent(hunk, other)];
+    const empty = here.last < here.first;
+    // A hunk without lines on this side is chosen by selecting across the place where it sits.
+    const whole = empty ? start <= here.last && end >= here.first : start <= here.first && end >= here.last;
+    for (let line = here.first; line <= here.last; line += 1) if (line >= start && line <= end) chosen.push([side, line]);
+    for (let line = there.first; line <= there.last; line += 1) {
+      const beside = here.first + (line - there.first);
+      if (whole || (beside >= start && beside <= end && beside <= here.last)) chosen.push([other, line]);
+    }
+  }
+  return chosen;
 }
 
 /**
@@ -137,4 +163,78 @@ function focusedText(text, start, end) {
   return focus && focus !== text.trim() ? focus : undefined;
 }
 
-module.exports = { extent, hunkAt, hunkBeside, stagedToWorkspace, hunkMarkdown, hunkContext, hunkCounts, asOpened, focusedText };
+/**
+ * A folder row: its path, its label, what is directly inside, and every file below it.
+ * @template {{path: string}} T
+ * @typedef {{folder: string, label: string, children: (Folder<T> | T)[], covers: T[]}} Folder
+ */
+
+/**
+ * Files as a folder tree, laid out as `staged tui` does: folders before files, both by name, and a chain of folders
+ * that each hold only one folder as a single row.
+ * @template {{path: string}} T
+ * @param {T[]} files
+ * @returns {(Folder<T> | T)[]}
+ */
+function folderTree(files) {
+  /**
+   * @param {T[]} inside files below `prefix`
+   * @param {string} prefix
+   * @returns {(Folder<T> | T)[]}
+   */
+  const walk = (inside, prefix) => {
+    /** @type {Map<string, T[]>} */
+    const folders = new Map();
+    /** @type {T[]} */
+    const here = [];
+    for (const file of inside) {
+      const rest = file.path.slice(prefix.length);
+      const end = rest.indexOf('/');
+      if (end < 0) here.push(file);
+      else folders.set(rest.slice(0, end), [...(folders.get(rest.slice(0, end)) || []), file]);
+    }
+    const rows = [...folders.keys()].sort().map((name) => {
+      const covers = folders.get(name) || [];
+      const folder = `${prefix}${name}/`;
+      const children = walk(covers, folder);
+      const [only] = children;
+      if (children.length === 1 && 'folder' in only) return { ...only, label: `${name}/${only.label}` };
+      return { folder, label: name, children, covers };
+    });
+    return [...rows, ...here.sort((a, b) => (a.path < b.path ? -1 : 1))];
+  };
+  return walk(files, '');
+}
+
+/**
+ * Breaks text into rows of whole words, for tree views, which never wrap a label.
+ * @param {string} text
+ * @param {number} [width]
+ */
+function wrap(text, width = 34) {
+  /** @type {string[]} */
+  const rows = [];
+  for (const line of text.split('\n').filter((item) => item.trim())) {
+    let row = '';
+    for (const word of line.trim().split(/\s+/)) {
+      if (row && row.length + 1 + word.length > width) {
+        rows.push(row);
+        row = word;
+      } else row = row ? `${row} ${word}` : word;
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+/**
+ * What a session is called in the UI: the request behind it, else its summary, else its ID.
+ * @param {{session: string, summary: string, intent: {text: string}}} session
+ * @param {number} [limit]
+ */
+function sessionName({ session, summary, intent }, limit = 80) {
+  const name = (intent.text.trim() || summary.trim() || session).split('\n')[0];
+  return name.length > limit ? name.slice(0, limit - 1).trimEnd() + '…' : name;
+}
+
+module.exports = { folderTree, wrap, sessionName, extent, hunkAt, hunkBeside, mapLine, selectedLines, hunkMarkdown, hunkContext, hunkCounts, asOpened, focusedText };

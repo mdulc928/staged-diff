@@ -1,4 +1,4 @@
-// Proposed hunks inside workspace files: line highlights, actions above each hunk, and a peek block with the proposed lines.
+// Proposed hunks inside workspace files: line highlights, actions above each hunk, and a peek block to read or edit the proposed lines.
 const vscode = require('vscode');
 const { extent, hunkAt, hunkContext, hunkCounts, hunkMarkdown } = require('./lines');
 
@@ -88,10 +88,13 @@ class Inline {
       editor.setDecorations(this.added, reversed ? covered : []);
       editor.setDecorations(this.between, between);
     }));
-    for (const [key, { ref }] of this.blocks) {
+    for (const [key, { thread, ref }] of this.blocks) {
       const file = this.model.file(ref.path);
       const diff = file && this.enabled ? await this.model.diff(file).catch(() => undefined) : undefined;
-      if (diff?.version !== ref.version) this.close(key);
+      if (diff?.version === ref.version) continue;
+      // Never throw away what someone is typing; saving is refused, and the label says why.
+      if (thread.comments[0].mode === vscode.CommentMode.Editing) thread.label = `${ref.path} changed since; copy your edit, cancel and peek again`;
+      else this.close(key);
     }
   }
 
@@ -126,6 +129,7 @@ class Inline {
           lens(reversed ? 'Undo Change' : 'Apply', 'staged.applyHunk', 'Write the staged side of this hunk to the workspace file'),
           lens(reversed ? 'Drop from Session' : 'Keep Mine', 'staged.pullHunk', 'Copy the workspace side of this hunk into the staged file'),
         ] : []),
+        ...(reversed || !this.model.place(document.uri)?.file.staged ? [] : [lens('Edit', 'staged.editHunk', 'Edit the proposed lines here')]),
         lens('Comment', 'staged.commentHunk', 'Leave feedback on this hunk for the agent'),
       ];
     });
@@ -151,9 +155,38 @@ class Inline {
     }]);
     thread.label = `${diff.path} · hunk ${hunk.index + 1} of ${diff.hunks.length} · ${hunkCounts(hunk, reversed)}`;
     thread.canReply = false;
-    thread.contextValue = diff.partial ? 'hunk' : 'wholeFile';
+    // A reversed session proposes nothing new: its change is the workspace file itself, open right here.
+    const editable = !reversed && Boolean(this.model.file(diff.path)?.staged);
+    thread.contextValue = [diff.partial ? 'hunk' : 'wholeFile', editable && 'editable'].filter(Boolean).join('.');
     thread.collapsibleState = vscode.CommentThreadCollapsibleState.Expanded;
     this.blocks.set(key, { thread, ref: { path: diff.path, version: diff.version, index: hunk.index } });
+  }
+
+  /**
+   * Turns a hunk's peek into an editor for its staged lines, opening the peek first if needed.
+   * @param {vscode.TextDocument} document the workspace file
+   * @param {FileDiff} diff
+   * @param {Hunk} hunk
+   */
+  edit(document, diff, hunk) {
+    const key = `${diff.path}#${hunk.index}`;
+    if (!this.blocks.has(key)) this.toggle(document, diff, hunk);
+    const thread = this.blocks.get(key)?.thread;
+    if (!thread) return;
+    thread.collapsibleState = vscode.CommentThreadCollapsibleState.Expanded;
+    thread.comments = [{
+      body: hunk.staged_lines.join('\n'), mode: vscode.CommentMode.Editing, author: { name: 'Editing the staged file' },
+    }];
+  }
+
+  /**
+   * The open peek a comment belongs to.
+   * @param {vscode.Comment} comment
+   */
+  blockOf(comment) {
+    const found = [...this.blocks].find(([, { thread }]) => thread.comments.includes(comment));
+    if (!found) throw new Error('This peek is no longer open.');
+    return { key: found[0], ref: found[1].ref };
   }
 
   /**

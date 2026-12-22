@@ -69,6 +69,54 @@
         "icon": "$(arrow-swap)"
       },
       {
+        "command": "staged.showSessions",
+        "title": "All Sessions",
+        "category": "Staged",
+        "icon": "$(arrow-left)"
+      },
+      {
+        "command": "staged.openSession",
+        "title": "Open Session",
+        "category": "Staged",
+        "icon": "$(arrow-right)"
+      },
+      {
+        "command": "staged.markDone",
+        "title": "Mark Session as Done…",
+        "category": "Staged",
+        "icon": "$(pass)"
+      },
+      {
+        "command": "staged.reopenSession",
+        "title": "Reopen Session",
+        "category": "Staged",
+        "icon": "$(issue-reopened)"
+      },
+      {
+        "command": "staged.viewAsTree",
+        "title": "View Files as Tree",
+        "category": "Staged",
+        "icon": "$(list-tree)"
+      },
+      {
+        "command": "staged.viewByStatus",
+        "title": "View Files by Status",
+        "category": "Staged",
+        "icon": "$(list-flat)"
+      },
+      {
+        "command": "staged.showDetails",
+        "title": "Show Summaries",
+        "category": "Staged",
+        "icon": "$(expand-all)"
+      },
+      {
+        "command": "staged.hideDetails",
+        "title": "Hide Summaries",
+        "category": "Staged",
+        "icon": "$(collapse-all)"
+      },
+      {
         "command": "staged.refresh",
         "title": "Refresh",
         "category": "Staged",
@@ -123,6 +171,34 @@
         "icon": "$(arrow-down)"
       },
       {
+        "command": "staged.applyLines",
+        "title": "Apply Selected Lines",
+        "category": "Staged",
+        "icon": "$(check)"
+      },
+      {
+        "command": "staged.pullLines",
+        "title": "Keep Workspace Side of Selected Lines",
+        "category": "Staged",
+        "icon": "$(arrow-down)"
+      },
+      {
+        "command": "staged.editHunk",
+        "title": "Edit Proposed Lines",
+        "category": "Staged",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "staged.hunk.save",
+        "title": "Save",
+        "category": "Staged"
+      },
+      {
+        "command": "staged.hunk.cancel",
+        "title": "Cancel",
+        "category": "Staged"
+      },
+      {
         "command": "staged.undo",
         "title": "Undo Last Apply or Pull",
         "category": "Staged",
@@ -136,7 +212,7 @@
       },
       {
         "command": "staged.discardSession",
-        "title": "Discard Session",
+        "title": "Delete Session",
         "category": "Staged",
         "icon": "$(trash)"
       },
@@ -283,35 +359,37 @@
     "views": {
       "staged": [
         {
+          "id": "staged.sessions",
+          "name": "Sessions",
+          "when": "staged.page != session"
+        },
+        {
           "id": "staged.files",
-          "name": "Proposed Changes"
+          "name": "Proposed Changes",
+          "when": "staged.page == session"
         },
         {
           "id": "staged.feedback",
-          "name": "Feedback"
+          "name": "Feedback",
+          "when": "staged.page == session"
         }
       ]
     },
     "viewsWelcome": [
       {
-        "view": "staged.files",
-        "when": "staged.state == ready && !staged.hasSession",
+        "view": "staged.sessions",
+        "when": "staged.state == ready",
         "contents": "No staged session for this workspace. Ask your agent to /stage a change and it appears here."
       },
       {
-        "view": "staged.files",
+        "view": "staged.sessions",
         "when": "staged.state == noFolder",
         "contents": "Open a folder to review its staged sessions."
       },
       {
-        "view": "staged.files",
+        "view": "staged.sessions",
         "when": "staged.state == failed",
         "contents": "The staged CLI could not be started.\n[Try Again](command:staged.refresh)\n[Set CLI Path](command:workbench.action.openSettings?%5B%22staged.path%22%5D)"
-      },
-      {
-        "view": "staged.files",
-        "when": "staged.state == ready && staged.hasSession",
-        "contents": "This session has no proposed changes."
       },
       {
         "view": "staged.feedback",
@@ -354,13 +432,25 @@
         "command": "staged.applyHunk",
         "key": "ctrl+' a",
         "mac": "cmd+' a",
-        "when": "editorTextFocus && resource in staged.resources"
+        "when": "editorTextFocus && resource in staged.resources && !editorHasSelection"
+      },
+      {
+        "command": "staged.applyLines",
+        "key": "ctrl+' a",
+        "mac": "cmd+' a",
+        "when": "editorTextFocus && resource in staged.resources && editorHasSelection"
       },
       {
         "command": "staged.pullHunk",
         "key": "ctrl+' o",
         "mac": "cmd+' o",
-        "when": "editorTextFocus && resource in staged.resources"
+        "when": "editorTextFocus && resource in staged.resources && !editorHasSelection"
+      },
+      {
+        "command": "staged.pullLines",
+        "key": "ctrl+' o",
+        "mac": "cmd+' o",
+        "when": "editorTextFocus && resource in staged.resources && editorHasSelection"
       },
       {
         "command": "staged.toggleHunk",
@@ -379,6 +469,24 @@
         "key": "ctrl+' f",
         "mac": "cmd+' f",
         "when": "resource in staged.resources"
+      },
+      {
+        "command": "staged.viewAsTree",
+        "key": "ctrl+' t",
+        "mac": "cmd+' t",
+        "when": "staged.hasSession && !staged.tree"
+      },
+      {
+        "command": "staged.viewByStatus",
+        "key": "ctrl+' t",
+        "mac": "cmd+' t",
+        "when": "staged.hasSession && staged.tree"
+      },
+      {
+        "command": "staged.editHunk",
+        "key": "ctrl+' e",
+        "mac": "cmd+' e",
+        "when": "editorTextFocus && !isInDiffEditor && resource in staged.resources"
       }
     ],
     "menus": {
@@ -510,28 +618,110 @@
         {
           "command": "staged.openHunkDiff",
           "when": "false"
+        },
+        {
+          "command": "staged.showSessions",
+          "when": "staged.hasSession"
+        },
+        {
+          "command": "staged.openSession",
+          "when": "false"
+        },
+        {
+          "command": "staged.markDone",
+          "when": "staged.hasSession && !staged.sessionDone"
+        },
+        {
+          "command": "staged.reopenSession",
+          "when": "staged.hasSession && staged.sessionDone"
+        },
+        {
+          "command": "staged.showDetails",
+          "when": "!staged.details"
+        },
+        {
+          "command": "staged.hideDetails",
+          "when": "staged.details"
+        },
+        {
+          "command": "staged.viewAsTree",
+          "when": "staged.hasSession && !staged.tree"
+        },
+        {
+          "command": "staged.viewByStatus",
+          "when": "staged.hasSession && staged.tree"
+        },
+        {
+          "command": "staged.applyLines",
+          "when": "resource in staged.resources && editorHasSelection"
+        },
+        {
+          "command": "staged.pullLines",
+          "when": "resource in staged.resources && editorHasSelection"
+        },
+        {
+          "command": "staged.editHunk",
+          "when": "resource in staged.resources && !isInDiffEditor"
+        },
+        {
+          "command": "staged.hunk.save",
+          "when": "false"
+        },
+        {
+          "command": "staged.hunk.cancel",
+          "when": "false"
         }
       ],
       "view/title": [
         {
-          "command": "staged.switchSession",
-          "when": "view == staged.files",
+          "command": "staged.viewAsTree",
+          "when": "view == staged.files && !staged.tree",
           "group": "navigation@1"
         },
         {
-          "command": "staged.applyAll",
-          "when": "view == staged.files && staged.hasSession",
+          "command": "staged.viewByStatus",
+          "when": "view == staged.files && staged.tree",
+          "group": "navigation@1"
+        },
+        {
+          "command": "staged.showDetails",
+          "when": "view =~ /^staged\\.(files|sessions)$/ && !staged.details",
           "group": "navigation@2"
         },
         {
-          "command": "staged.showSummary",
-          "when": "view == staged.files && staged.hasSession",
+          "command": "staged.hideDetails",
+          "when": "view =~ /^staged\\.(files|sessions)$/ && staged.details",
+          "group": "navigation@2"
+        },
+        {
+          "command": "staged.applyAll",
+          "when": "view == staged.files",
           "group": "navigation@3"
+        },
+        {
+          "command": "staged.markDone",
+          "when": "view == staged.files && !staged.sessionDone",
+          "group": "navigation@4"
+        },
+        {
+          "command": "staged.reopenSession",
+          "when": "view == staged.files && staged.sessionDone",
+          "group": "navigation@4"
+        },
+        {
+          "command": "staged.refresh",
+          "when": "view == staged.sessions",
+          "group": "navigation@5"
         },
         {
           "command": "staged.refresh",
           "when": "view == staged.files",
-          "group": "navigation@4"
+          "group": "1_session@0"
+        },
+        {
+          "command": "staged.showSummary",
+          "when": "view == staged.files",
+          "group": "1_session@0"
         },
         {
           "command": "staged.undo",
@@ -549,11 +739,6 @@
           "group": "1_session@3"
         },
         {
-          "command": "staged.discardSession",
-          "when": "view == staged.files && staged.hasSession",
-          "group": "2_discard@1"
-        },
-        {
           "command": "staged.copyAll",
           "when": "view == staged.feedback && staged.openFeedback",
           "group": "navigation@1"
@@ -562,9 +747,49 @@
           "command": "staged.resolveAll",
           "when": "view == staged.feedback && staged.openFeedback",
           "group": "1_feedback@1"
+        },
+        {
+          "command": "staged.discardSession",
+          "when": "view == staged.files",
+          "group": "2_discard@1"
         }
       ],
       "view/item/context": [
+        {
+          "command": "staged.markDone",
+          "when": "view == staged.sessions && viewItem == sessionOpen",
+          "group": "inline@1"
+        },
+        {
+          "command": "staged.reopenSession",
+          "when": "view == staged.sessions && viewItem == sessionDone",
+          "group": "inline@1"
+        },
+        {
+          "command": "staged.discardSession",
+          "when": "view == staged.sessions && viewItem =~ /^session/",
+          "group": "inline@2"
+        },
+        {
+          "command": "staged.openSession",
+          "when": "view == staged.sessions && viewItem =~ /^session/",
+          "group": "1_open@1"
+        },
+        {
+          "command": "staged.markDone",
+          "when": "view == staged.sessions && viewItem == sessionOpen",
+          "group": "2_done@1"
+        },
+        {
+          "command": "staged.reopenSession",
+          "when": "view == staged.sessions && viewItem == sessionDone",
+          "group": "2_done@1"
+        },
+        {
+          "command": "staged.discardSession",
+          "when": "view == staged.sessions && viewItem =~ /^session/",
+          "group": "3_delete@1"
+        },
         {
           "command": "staged.peekFile",
           "when": "view == staged.files && viewItem =~ /^file/",
@@ -701,18 +926,38 @@
         },
         {
           "command": "staged.applyHunk",
-          "when": "resource in staged.resources",
+          "when": "resource in staged.resources && !editorHasSelection",
+          "group": "staged@2"
+        },
+        {
+          "command": "staged.applyLines",
+          "when": "resource in staged.resources && editorHasSelection",
           "group": "staged@2"
         },
         {
           "command": "staged.pullHunk",
-          "when": "resource in staged.resources",
+          "when": "resource in staged.resources && !editorHasSelection",
+          "group": "staged@3"
+        },
+        {
+          "command": "staged.pullLines",
+          "when": "resource in staged.resources && editorHasSelection",
           "group": "staged@3"
         },
         {
           "command": "staged.toggleHunk",
           "when": "resource in staged.resources && !isInDiffEditor",
           "group": "staged@4"
+        },
+        {
+          "command": "staged.editHunk",
+          "when": "resource in staged.resources && !isInDiffEditor",
+          "group": "staged@5"
+        },
+        {
+          "command": "staged.openStagedFile",
+          "when": "resource in staged.resources",
+          "group": "staged@6"
         }
       ],
       "comments/commentThread/context": [
@@ -725,23 +970,28 @@
       "comments/commentThread/title": [
         {
           "command": "staged.applyHunk",
-          "when": "commentController == staged-hunks && commentThread == hunk",
+          "when": "commentController == staged-hunks && commentThread =~ /^hunk/",
           "group": "navigation@1"
         },
         {
           "command": "staged.pullHunk",
-          "when": "commentController == staged-hunks && commentThread == hunk",
+          "when": "commentController == staged-hunks && commentThread =~ /^hunk/",
           "group": "navigation@2"
+        },
+        {
+          "command": "staged.editHunk",
+          "when": "commentController == staged-hunks && commentThread =~ /editable/",
+          "group": "navigation@3"
         },
         {
           "command": "staged.commentHunk",
           "when": "commentController == staged-hunks",
-          "group": "navigation@3"
+          "group": "navigation@4"
         },
         {
           "command": "staged.openHunkDiff",
           "when": "commentController == staged-hunks",
-          "group": "navigation@4"
+          "group": "navigation@5"
         }
       ],
       "comments/comment/title": [
@@ -781,6 +1031,16 @@
           "command": "staged.comment.save",
           "when": "commentController == staged",
           "group": "inline@1"
+        },
+        {
+          "command": "staged.hunk.save",
+          "when": "commentController == staged-hunks",
+          "group": "inline@1"
+        },
+        {
+          "command": "staged.hunk.cancel",
+          "when": "commentController == staged-hunks",
+          "group": "inline@2"
         }
       ]
     }

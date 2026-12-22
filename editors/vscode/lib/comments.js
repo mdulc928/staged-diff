@@ -1,6 +1,6 @@
 // Review comments, shown with VS Code's own comment widgets.
 const vscode = require('vscode');
-const { extent, focusedText, stagedToWorkspace } = require('./lines');
+const { extent, focusedText, mapLine } = require('./lines');
 const { lineRange } = require('./trees');
 
 /** @typedef {import('./model').Model} Model */
@@ -68,8 +68,8 @@ class Comments {
       // Repeat it beside the hunk in the workspace file, where the reviewer is reading.
       const diff = await this.model.diff(file).catch(() => undefined);
       if (!diff || diff.binary) continue;
-      const start = stagedToWorkspace(diff.hunks, comment.current_start);
-      const end = Math.max(start, stagedToWorkspace(diff.hunks, comment.current_end));
+      const start = mapLine(diff.hunks, comment.current_start, 'staged');
+      const end = Math.max(start, mapLine(diff.hunks, comment.current_end, 'staged'));
       wanted.set(id + '/workspace', { uri: workspace, range: lines(start, end), comment });
     }
     if (session !== this.model.session) return; // A newer reload is drawing.

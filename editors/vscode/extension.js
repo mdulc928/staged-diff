@@ -5,9 +5,9 @@ const vscode = require('vscode');
 const { CONFIRM, RequestError } = require('./lib/client');
 const { Comments } = require('./lib/comments');
 const { Inline, plainEditors } = require('./lib/inline');
-const { hunkBeside } = require('./lib/lines');
+const { hunkBeside, mapLine, selectedLines, sessionName } = require('./lib/lines');
 const { Model } = require('./lib/model');
-const { FeedbackTree, FilesTree } = require('./lib/trees');
+const { FeedbackTree, FilesTree, SessionsTree } = require('./lib/trees');
 
 /** @typedef {import('./lib/model').ProposedFile} ProposedFile */
 /** @typedef {import('./lib/model').Feedback} Feedback */
@@ -48,7 +48,9 @@ function activate(context) {
   status.name = 'Staged Session';
   status.command = 'staged.switchSession';
   const infoChanged = new vscode.EventEmitter();
-  const filesView = vscode.window.createTreeView('staged.files', { treeDataProvider: new FilesTree(model) });
+  const trees = { sessions: new SessionsTree(model), files: new FilesTree(model) };
+  const sessionsView = vscode.window.createTreeView('staged.sessions', { treeDataProvider: trees.sessions });
+  const filesView = vscode.window.createTreeView('staged.files', { treeDataProvider: trees.files });
   const feedbackView = vscode.window.createTreeView('staged.feedback', { treeDataProvider: new FeedbackTree(model) });
   /** @type {Set<string> | undefined} */
   let seen;
@@ -66,11 +68,14 @@ function activate(context) {
     /** @type {Record<string, unknown>} */
     const keys = {
       state: model.state, hasSession: Boolean(session), canUndo: Boolean(session?.undo), openFeedback: open > 0,
+      page: model.page, details: model.details, tree: model.tree, sessionDone: Boolean(session?.done_at),
       resources: Object.fromEntries([...model.places.keys()].map((key) => [key, true])),
     };
     for (const [key, value] of Object.entries(keys)) vscode.commands.executeCommand('setContext', 'staged.' + key, value);
-    filesView.description = session ? sessionName(session) : undefined;
-    filesView.message = model.state === 'failed' ? model.failure : undefined;
+    sessionsView.message = model.state === 'failed' ? model.failure : undefined;
+    filesView.description = session?.done_at ? 'Done' : undefined;
+    // The one place in a native view where text wraps, so the request can be read in full.
+    filesView.message = session && (session.intent.text.trim() || session.summary.trim() || undefined);
     feedbackView.badge = open ? { value: open, tooltip: `${open} open` } : undefined;
     const pending = session?.files.filter((file) => file.status !== 'APPLIED').length || 0;
     status.text = `$(diff-multiple) ${session ? sessionName(session, 24) : 'staged'} · ${pending}${open ? ` $(comment) ${open}` : ''}`;
@@ -85,7 +90,7 @@ function activate(context) {
   /** Offers a session an agent created since the last reload, without leaving the current one. */
   const announce = () => {
     if (model.state !== 'ready') return;
-    const fresh = seen && model.sessions.filter((row) => !seen?.has(row.session) && row.session !== model.session?.session);
+    const fresh = seen && model.sessions.filter((row) => !seen?.has(row.session) && row.session !== model.session?.session && row.done_at === null);
     seen = new Set(model.sessions.map((row) => row.session));
     for (const row of fresh || []) {
       vscode.window.showInformationMessage(`New staged session: ${sessionName(row)}`, 'Review').then((answer) => {
@@ -138,10 +143,24 @@ function activate(context) {
       const file = model.file(String(from.path));
       if (file) return file;
     }
-    const uri = from instanceof vscode.Uri ? from : vscode.window.activeTextEditor?.document.uri;
-    const place = model.place(uri);
+    const tab = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+    // While a comment box has focus it is the active editor, so fall back to the file its tab shows.
+    const shown = tab instanceof vscode.TabInputTextDiff ? [tab.modified, tab.original] : tab instanceof vscode.TabInputText ? [tab.uri] : [];
+    const uris = from instanceof vscode.Uri ? [from] : [vscode.window.activeTextEditor?.document.uri, ...shown];
+    const place = uris.map((uri) => model.place(uri)).find(Boolean);
     if (!place) throw new Error('This is not a proposed file in the staged session.');
     return place.file;
+  };
+
+  /**
+   * The session a command is about: a row of the list, or the loaded one.
+   * @param {unknown} from
+   */
+  const sessionOf = (from) => {
+    const id = from && typeof from === 'object' && 'session' in from ? from.session : model.session?.session;
+    const row = model.sessions.find((item) => item.session === id);
+    if (!row) throw new Error('No staged session is loaded.');
+    return row;
   };
 
   /**
@@ -191,6 +210,42 @@ function activate(context) {
   };
 
   /**
+   * Applies or pulls only the changed lines selected in the active editor, on either side of a diff.
+   * @param {'apply' | 'pull'} method
+   */
+  const moveLines = async (method) => {
+    const editor = vscode.window.activeTextEditor;
+    const place = model.place(editor?.document.uri);
+    if (!editor || !place) throw new Error('Select lines in a proposed file.');
+    const { start, end } = editor.selection;
+    if (!await saved([place.file])) return;
+    const diff = await model.diff(model.file(place.file.path) || place.file);
+    if (!diff.partial) throw new Error(`${diff.path} moves as a whole file; use Apply File.`);
+    // A selection that stops at the start of a line does not include that line.
+    const last = end.line > start.line && end.character === 0 ? end.line : end.line + 1;
+    const lines = selectedLines(diff.hunks, place.side, start.line + 1, last);
+    if (!lines.length) throw new Error('The selection has no changed lines.');
+    const result = await change(method, { file: diff.path, lines, version: diff.version }, 'Apply');
+    if (result) vscode.window.setStatusBarMessage(`$(check) ${method === 'apply' ? 'Applied' : 'Kept your side of'} ${result.lines} changed line${result.lines === 1 ? '' : 's'}`, 3000);
+  };
+
+  /**
+   * The line of `side` that matches the cursor, when the active editor shows this file.
+   * @param {ProposedFile} file
+   * @param {import('./lib/lines').Side} side
+   */
+  const cursorLine = async (file, side) => {
+    const editor = vscode.window.activeTextEditor;
+    const place = model.place(editor?.document.uri);
+    if (!editor || place?.file.path !== file.path) return undefined;
+    const line = editor.selection.active.line + 1;
+    return place.side === side ? line : mapLine((await model.diff(file)).hunks, line, place.side);
+  };
+
+  /** The side a diff shows on the right. */
+  const rightSide = () => (model.session?.reverse ? 'workspace' : 'staged');
+
+  /**
    * Puts feedback on the clipboard as a prompt for the agent.
    * @param {{id?: string, file?: string}} which
    */
@@ -208,20 +263,55 @@ function activate(context) {
       const items = model.sessions.map((row) => ({
         id: row.session,
         label: `${row.session === model.session?.session ? '$(check) ' : ''}${sessionName(row)}`,
+        row,
         description: [`${row.changes} file${row.changes === 1 ? '' : 's'}`, row.open_comments && `${row.open_comments} open feedback`,
-          row.branch, row.reverse && 'reversed'].filter(Boolean).join(' · '),
-        detail: [row.session, row.intent.text.split('\n')[0]].filter(Boolean).join(' — '),
-      }));
+          row.branch, row.reverse && 'reversed', row.done_at !== null && 'done'].filter(Boolean).join(' · '),
+        detail: row.intent.text.trim() ? row.summary.split('\n')[0] : undefined,
+      })).sort((a, b) => Number(a.row.done_at !== null) - Number(b.row.done_at !== null));
       if (!items.length) return vscode.window.showInformationMessage('No staged sessions for this workspace.');
       const picked = await vscode.window.showQuickPick(items, { placeHolder: 'Session to review', matchOnDescription: true, matchOnDetail: true });
       return picked && model.choose(picked.id);
     },
-    openDiff: (from) => openDiff(fileOf(from)),
+    showSessions: () => model.show('sessions'),
+    openSession: (from) => model.choose(sessionOf(from).session),
+    viewAsTree: () => model.setTree(true),
+    viewByStatus: () => model.setTree(false),
+    showDetails: () => model.setDetails(true),
+    hideDetails: () => model.setDetails(false),
+    markDone: async (from) => {
+      const row = sessionOf(from);
+      const id = row.session;
+      const loaded = id === model.session?.session;
+      const files = `${row.changes} proposed file${row.changes === 1 ? '' : 's'}`;
+      const [keep, clear, remove] = ['Keep Session', 'Clear Proposals', 'Delete Session'];
+      const answer = await vscode.window.showInformationMessage(`Mark “${sessionName(row)}” as done?`, {
+        modal: true,
+        detail: `Keep it to look back at it later under Done.\n\n${row.changes ? `Clear it to discard its ${files} and keep its intent and feedback.\n\n` : ''}`
+          + 'Delete it to remove everything it holds.\n\nYour workspace files stay as they are.',
+      }, keep, ...(row.changes ? [clear] : []), remove);
+      if (!answer) return;
+      try {
+        // The answer above is the confirmation, so the server need not ask again.
+        if (answer === remove) await model.request('clean', { session: id, whole: true, yes: true });
+        if (answer === clear) await model.request('clean', { session: id, all: true, yes: true });
+        if (answer !== remove) await model.request('done', { session: id });
+        if (loaded) await model.leave();
+      } finally {
+        await model.refresh();
+      }
+    },
+    reopenSession: (from) => change('done', { session: sessionOf(from).session, done: false }),
+    openDiff: async (from) => {
+      const file = fileOf(from);
+      return openDiff(file, await cursorLine(file, rightSide()));
+    },
     openWorkspaceFile: (from) => vscode.window.showTextDocument(model.uri(fileOf(from), 'workspace')),
-    openStagedFile: (from) => {
+    openStagedFile: async (from) => {
       const file = fileOf(from);
       if (!file.staged) throw new Error(`${file.path} is a proposed deletion and has no staged file.`);
-      return vscode.window.showTextDocument(model.uri(file, 'staged'));
+      const line = await cursorLine(file, 'staged');
+      const selection = line ? new vscode.Range(line - 1, 0, line - 1, 0) : undefined;
+      return vscode.window.showTextDocument(model.uri(file, 'staged'), { selection });
     },
     applyFile: async (from) => {
       const file = fileOf(from);
@@ -237,6 +327,32 @@ function activate(context) {
     },
     applyHunk: (from) => moveHunk('apply', from),
     pullHunk: (from) => moveHunk('pull', from),
+    applyLines: () => moveLines('apply'),
+    pullLines: () => moveLines('pull'),
+    editHunk: async (from) => {
+      const { diff, hunk } = await inline.resolve(from);
+      const file = model.file(diff.path);
+      if (!file?.staged) throw new Error(`${diff.path} is a proposed deletion and has no staged lines to edit.`);
+      inline.edit(await vscode.workspace.openTextDocument(model.uri(file, 'workspace')), diff, hunk);
+    },
+    'hunk.save': async (comment) => {
+      const { key, ref } = inline.blockOf(comment);
+      const file = model.file(ref.path);
+      if (!file || !await saved([file])) return;
+      const text = typeof comment.body === 'string' ? comment.body : comment.body.value;
+      const before = (await model.diff(file)).hunks[ref.index];
+      await model.request('edit', { file: ref.path, hunk: ref.index, version: ref.version, text });
+      inline.close(key);
+      await model.refresh();
+      // Show the result in the same place, unless the edit made the hunk disappear.
+      const current = model.file(ref.path);
+      const diff = current && await model.diff(current);
+      const hunk = diff?.hunks.find((item) => item.workspace_start === before?.workspace_start);
+      if (current && diff && hunk) inline.toggle(await vscode.workspace.openTextDocument(model.uri(current, 'workspace')), diff, hunk);
+    },
+    'hunk.cancel': async (comment) => {
+      inline.close(inline.blockOf(comment).key);
+    },
     pullFile: async (from) => {
       const file = fileOf(from);
       return await saved([file]) && change('pull', { file: file.path });
@@ -244,13 +360,20 @@ function activate(context) {
     undo: async () => {
       const undo = model.session?.undo;
       if (!undo) return vscode.window.showInformationMessage('Nothing to undo in this session.');
-      const question = `Undo the last ${undo.target === 'staging' ? 'pull into the session' : 'apply'}?`;
+      const question = `Undo the last ${undo.target === 'staging' ? 'change to the staged files' : 'apply'}?`;
       if (await vscode.window.showWarningMessage(question, { modal: true, detail: undo.paths.join('\n') }, 'Undo') !== 'Undo') return undefined;
       const files = (model.session?.files || []).filter((file) => undo.paths.includes(file.path));
       return await saved(files) && change('undo', {}, 'Undo Anyway');
     },
     discardFile: (from) => change('clean', { file: fileOf(from).path }, 'Discard'),
-    discardSession: () => change('clean', { whole: true }, 'Discard'),
+    discardSession: async (from) => {
+      const { session } = sessionOf(from);
+      const loaded = session === model.session?.session;
+      if (await change('clean', { session, whole: true }, 'Delete') && loaded) {
+        await model.leave();
+        await model.refresh();
+      }
+    },
     nextHunk: () => move(1),
     previousHunk: () => move(-1),
     toggleInline: () => vscode.workspace.getConfiguration('staged').update('inlineHunks', !inline.enabled, vscode.ConfigurationTarget.Global),
@@ -277,7 +400,7 @@ function activate(context) {
     openHunkDiff: async (from) => {
       const { diff, hunk } = await inline.resolve(from);
       const file = model.file(diff.path);
-      return file && openDiff(file, model.session?.reverse ? hunk.workspace_start : hunk.staged_start);
+      return file && openDiff(file, rightSide() === 'workspace' ? hunk.workspace_start : hunk.staged_start);
     },
     comment: () => vscode.commands.executeCommand('workbench.action.addComment'),
     commentHunk: async (from) => {
@@ -310,8 +433,7 @@ function activate(context) {
     'comment.reveal': (/** @type {Feedback} */ comment) => {
       const file = model.file(comment.file);
       if (!file) throw new Error(`${comment.file} is no longer part of the session.`);
-      const right = model.session?.reverse ? 'workspace' : 'staged';
-      if (comment.side === right) return openDiff(file, comment.current_start);
+      if (comment.side === rightSide()) return openDiff(file, comment.current_start);
       const range = new vscode.Range(comment.current_start - 1, 0, comment.current_start - 1, 0);
       return vscode.window.showTextDocument(model.uri(file, comment.side), { selection: range });
     },
@@ -348,7 +470,7 @@ function activate(context) {
     }));
   }
   context.subscriptions.push(
-    log, model, inline, comments, status, infoChanged, filesView, feedbackView,
+    log, model, inline, comments, status, infoChanged, sessionsView, filesView, feedbackView,
     model.onDidChange(update),
     vscode.languages.registerCodeLensProvider({ scheme: 'file' }, inline),
     vscode.workspace.registerTextDocumentContentProvider(EMPTY, { provideTextDocumentContent: () => '' }),
@@ -374,17 +496,7 @@ function activate(context) {
     }),
   );
   const ready = model.refresh();
-  return { model, comments, inline, ready };
-}
-
-/**
- * A session's name for people: its summary's first line, or its ID.
- * @param {{session: string, summary: string}} session
- * @param {number} [limit]
- */
-function sessionName({ session, summary }, limit = 60) {
-  const name = summary.trim().split('\n')[0] || session;
-  return name.length > limit ? name.slice(0, limit - 1) + '…' : name;
+  return { model, comments, inline, trees, ready };
 }
 
 /**

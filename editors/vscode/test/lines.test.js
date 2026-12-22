@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { asOpened, focusedText, hunkAt, hunkBeside, hunkContext, hunkCounts, hunkMarkdown, stagedToWorkspace } = require('../lib/lines');
+const { asOpened, focusedText, folderTree, hunkAt, hunkBeside, hunkContext, hunkCounts, hunkMarkdown, mapLine, selectedLines, sessionName, wrap } = require('../lib/lines');
 
 // Workspace a b c d e; staged A1 A2 b c x d (a replaced by two lines, x inserted before d, e removed).
 const HUNKS = [
@@ -22,9 +22,20 @@ test('steps between hunks and wraps', () => {
   assert.equal(hunkBeside([], 'workspace', 1, 1), undefined);
 });
 
-test('maps staged lines to workspace lines', () => {
-  assert.deepEqual([1, 2, 3, 4, 5, 6].map((n) => stagedToWorkspace(HUNKS, n)), [1, 1, 2, 3, 4, 4]);
-  assert.equal(stagedToWorkspace([], 9), 9);
+test('maps lines between the sides', () => {
+  assert.deepEqual([1, 2, 3, 4, 5, 6].map((n) => mapLine(HUNKS, n, 'staged')), [1, 1, 2, 3, 4, 4]);
+  assert.deepEqual([1, 2, 3, 4, 5].map((n) => mapLine(HUNKS, n, 'workspace')), [1, 3, 4, 6, 7]);
+  assert.equal(mapLine([], 9, 'staged'), 9);
+});
+
+test('turns a selection into the changed lines it stands for', () => {
+  const hunks = [{ index: 0, workspace_start: 2, workspace_lines: ['a', 'b', 'c'], staged_start: 2, staged_lines: ['A', 'B'] }];
+  assert.deepEqual(selectedLines(hunks, 'staged', 2, 2), [['staged', 2], ['workspace', 2]]);
+  assert.deepEqual(selectedLines(hunks, 'staged', 1, 9), [['staged', 2], ['staged', 3], ['workspace', 2], ['workspace', 3], ['workspace', 4]]);
+  assert.deepEqual(selectedLines(hunks, 'workspace', 4, 4), [['workspace', 4]]);
+  assert.deepEqual(selectedLines(hunks, 'workspace', 5, 9), []);
+  assert.deepEqual(selectedLines([HUNKS[1]], 'workspace', 3, 4), [['staged', 5]]);
+  assert.deepEqual(selectedLines([HUNKS[1]], 'workspace', 4, 4), []);
 });
 
 test('writes a hunk as a diff block in reading order', () => {
@@ -47,6 +58,32 @@ test('surrounds a hunk with unchanged lines only', () => {
 test('keeps the path the editor opened', { skip: process.platform === 'win32' }, () => {
   assert.equal(asOpened('/private/tmp/r/a.py', '/private/tmp/r', '/tmp/r'), '/tmp/r/a.py');
   assert.equal(asOpened('/elsewhere/a.py', '/private/tmp/r', '/tmp/r'), '/elsewhere/a.py');
+});
+
+test('lays files out as folders first, with lone folders on one row', () => {
+  const files = ['README.md', 'src/pkg/cli/main.py', 'src/pkg/cli/args.py', 'src/pkg/tui.py', 'a/b/c.txt'].map((path) => ({ path }));
+  /** @param {any} node */
+  const show = (node) => ('folder' in node ? [node.label, node.folder, node.covers.length, node.children.map(show)] : node.path);
+  assert.deepEqual(folderTree(files).map(show), [
+    ['a/b', 'a/b/', 1, ['a/b/c.txt']],
+    ['src/pkg', 'src/pkg/', 3, [['cli', 'src/pkg/cli/', 2, ['src/pkg/cli/args.py', 'src/pkg/cli/main.py']], 'src/pkg/tui.py']],
+    'README.md',
+  ]);
+  assert.deepEqual(folderTree([]), []);
+});
+
+test('names a session by its intent, then its summary, then its ID', () => {
+  const session = { session: 'abc', summary: 'What changed', intent: { text: 'Why\nmore' } };
+  assert.equal(sessionName(session), 'Why');
+  assert.equal(sessionName({ ...session, intent: { text: '' } }), 'What changed');
+  assert.equal(sessionName({ session: 'abc', summary: ' ', intent: { text: '' } }), 'abc');
+  assert.equal(sessionName({ ...session, intent: { text: 'one two three' } }, 8), 'one two…');
+});
+
+test('wraps text into rows of whole words', () => {
+  assert.deepEqual(wrap('one two three\n\n  four', 7), ['one two', 'three', 'four']);
+  assert.deepEqual(wrap('unbreakable a', 4), ['unbreakable', 'a']);
+  assert.deepEqual(wrap(' '), []);
 });
 
 test('quotes a selection only when it is part of the line', () => {

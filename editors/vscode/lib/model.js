@@ -8,14 +8,17 @@ const { asOpened } = require('./lines');
 /** @typedef {import('./lines').Side} Side */
 /** @typedef {{path: string, original: string, status: string, summary: string, staged: string | null, workspace: string, added: number, removed: number}} ProposedFile */
 /** @typedef {{id: string, file: string, side: Side, comment: string, status: 'open' | 'resolved', current_start: number, current_end: number, outdated: boolean, created_at: number}} Feedback */
-/** @typedef {{session: string, branch: string | null, reverse: boolean, summary: string, intent: {text: string, refs: string[]}, files: ProposedFile[], comments: Feedback[], undo: {target: string, paths: string[]} | null}} LoadedSession */
-/** @typedef {{session: string, changes: number, branch: string | null, reverse: boolean, summary: string, intent: {text: string, refs: string[]}, open_comments: number}} SessionRow */
+/** @typedef {{session: string, branch: string | null, reverse: boolean, done_at: number | null, summary: string, intent: {text: string, refs: string[]}, files: ProposedFile[], comments: Feedback[], undo: {target: string, paths: string[]} | null}} LoadedSession */
+/** @typedef {{session: string, changes: number, branch: string | null, reverse: boolean, done_at: number | null, summary: string, intent: {text: string, refs: string[]}, open_comments: number}} SessionRow */
 /** @typedef {{path: string, version: string, binary: boolean, partial: boolean, hunks: Hunk[]}} FileDiff */
 /** @typedef {{file: ProposedFile, side: Side}} Place */
 /** @typedef {'starting' | 'ready' | 'failed' | 'noFolder'} State */
 
-/** Workspace state key for the session chosen in the switcher. */
+/** Workspace state keys: the chosen session, the sidebar page, whether details are expanded, and whether files show as folders. */
 const CHOSEN = 'staged.session';
+const PAGE = 'staged.page';
+const DETAILS = 'staged.details';
+const TREE = 'staged.tree';
 
 /** The loaded session and its diffs; fires `onDidChange` after every reload. */
 class Model {
@@ -92,7 +95,9 @@ class Model {
         /** @param {string | undefined} id */
         const known = (id) => (this.sessions.some((row) => row.session === id) ? id : undefined);
         // Stay on the session under review; an agent starting another one must not swap it out.
-        const id = known(this.memory.get(CHOSEN)) || known(this.session?.session) || active;
+        // The CLI falls back to a done session when nothing is open; here that is only shown when chosen.
+        const open = this.sessions.filter((row) => row.done_at === null).map((row) => row.session);
+        const id = known(this.memory.get(CHOSEN)) || known(this.session?.session) || (open.includes(active) ? active : open[0]);
         this.session = id ? await this.client.request('session', { session: id }) : undefined;
         this.state = 'ready';
       }
@@ -113,21 +118,69 @@ class Model {
     this.changed.fire();
   }
 
-  /** @param {string} id */
+  /**
+   * Loads a session and shows its page.
+   * @param {string} id
+   */
   async choose(id) {
     await this.memory.update(CHOSEN, id);
+    await this.memory.update(PAGE, 'session');
     await this.refresh();
   }
 
+  /** Lets go of the loaded session, so the next reload picks an open one. */
+  async leave() {
+    await this.memory.update(CHOSEN, undefined);
+    this.session = undefined;
+    await this.show('sessions');
+  }
+
   /**
-   * Sends a request about the loaded session.
+   * The sidebar page: every session, or the loaded one.
+   * @returns {'sessions' | 'session'}
+   */
+  get page() {
+    return this.session ? this.memory.get(PAGE, 'session') : 'sessions';
+  }
+
+  /** @param {'sessions' | 'session'} page */
+  async show(page) {
+    await this.memory.update(PAGE, page);
+    this.changed.fire();
+  }
+
+  /** Whether summaries are listed under every file and session, or only under those opened one at a time. */
+  get details() {
+    return this.memory.get(DETAILS, false);
+  }
+
+  /** @param {boolean} on */
+  async setDetails(on) {
+    await this.memory.update(DETAILS, on);
+    this.changed.fire();
+  }
+
+  /** Whether the files show as a folder tree instead of grouped by status. */
+  get tree() {
+    return this.memory.get(TREE, false);
+  }
+
+  /** @param {boolean} on */
+  async setTree(on) {
+    await this.memory.update(TREE, on);
+    this.changed.fire();
+  }
+
+  /**
+   * Sends a request about the loaded session, or another one named in the params.
    * @param {string} method
    * @param {Record<string, unknown>} [params]
    * @returns {Promise<any>}
    */
   request(method, params = {}) {
-    if (!this.client || !this.session) return Promise.reject(new Error('No staged session is loaded.'));
-    return this.client.request(method, { session: this.session.session, ...params });
+    const session = params.session || this.session?.session;
+    if (!this.client || !session) return Promise.reject(new Error('No staged session is loaded.'));
+    return this.client.request(method, { ...params, session });
   }
 
   /**
