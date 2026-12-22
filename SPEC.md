@@ -169,6 +169,7 @@ Global selection options (`-s`, `-t`, `--root`, `-v`, `-h`) are accepted before 
 | `diff -v`, `diff --verbose` | Verbose Review | Show session and file summaries in the overview or before selected diffs |
 | `init [id] [-r]`         | Initialize               | Create or reuse session; bind to active shell; `-r`/`--reverse` marks it reversed (refused for a session with proposals) |
 | `compose [prefix ...]`   | Compose                  | Undo every reversed session's change at once; report `OVERLAP`, `TWICE`, and with `--base <dir>`/`--base-rev <rev>` also `MISMATCH` and `MISSING`; exit 1 on any |
+| `serve`                  | Editor Server            | Speak JSON-RPC 2.0 over stdio until standard input closes (see Editor Server) |
 | `diff -f <f>`            | File Diff                | Open visual diff in configured editor                                       |
 | `diff --all`             | Bulk Diff                | Open visual diff sequentially for all pending changes                       |
 | `diff -f <f> -a`         | File Apply               | Apply single file immediately instead of opening diff                       |
@@ -351,6 +352,31 @@ If a query matches multiple files at any step, resolution halts and outputs all 
 - With a `v` selection in the diff, `a` applies and `o` pulls only the changed lines in the selected rows, folded rows included, instead of the hunk at the cursor. Unchanged lines in the selection are ignored; a selection with no changed lines does nothing. `A`, `O` and the file list still act on the whole file.
 - Applying removes the selected workspace lines and adds the selected staged lines; unselected removals stay in the workspace and unselected additions stay only proposed. Pulling does the reverse to the staged file. Within a hunk, lines keep the order the diff shows them in: row by row side by side, removed lines before added ones in the unified view.
 - The same checks, backups and `staged undo` as hunk applies and pulls apply (in place only, UTF-8 text, line terminators kept). The selection is refused, changing nothing, when either file differs from the lines the diff was drawn from.
+
+### Editor Server (`serve`)
+
+`staged serve` is the interface for editor extensions, so none of them reimplements a rule of this document. Messages are JSON-RPC 2.0 objects, one per line, on standard input and output; logs go to standard error. It opens no port and exits with status 0 when standard input closes. Requests are answered in order.
+
+| Method | Params (`session` is required except for `hello` and `sessions`) | Result |
+| --- | --- | --- |
+| `hello` | | `protocol` (1), `workspace`, `staging_root` |
+| `sessions` | `all_repos` | `sessions` as in `--sessions --json` plus `open_comments`; `active`, the session the CLI would select, or null |
+| `session` | | The overview JSON plus each file's `original` path, `comments`, `directory`, and `undo` (`target`, `paths`) or null |
+| `diff` | `file` | `hunks` (`index`, `workspace_start`, `workspace_lines`, `staged_start`, `staged_lines`; 1-based), `binary`, `partial`, `version` |
+| `apply` | `file`, `hunk`, `version`, `yes` | Apply everything, one file, or one hunk |
+| `pull` | `file`, `hunk`, `version` | Copy the workspace side of a file or hunk into staging |
+| `undo` | `yes` | Undo the last apply or pull |
+| `clean` | one of `file`, `all`, `whole`; `yes` | Discard proposals or the whole session |
+| `comment.add` | `file`, `start_line`, `end_line`, `side`, `select`, `comment` | The new comment |
+| `comment.edit`, `comment.delete` | `id`; `comment` to edit | The changed comments |
+| `comment.resolve` | `id`, `resolved` (default true) | Resolve or reopen one comment; without `id`, resolve all |
+| `prompt` | `id`, `file`, `resolved` | `text`, as `feedback --prompt` prints it; `id` selects one comment whatever its status |
+
+- **Paths** are exact proposed paths. The server never matches partial names.
+- **Errors** use code 1 for a refusal, 2 for a question to put to the user and repeat with `yes`, and the JSON-RPC codes otherwise. Branch protection and merge conflicts are refusals; there is no `force`.
+- **Hunks** need the `version` from the `diff` they were read from. If either side has changed since, the request is refused and changes nothing. `partial` is false for binary files, renames and deletions, which apply only as whole files.
+- **Comments** carry `current_start` and `current_end`, where their quoted lines are now, and `outdated` when those lines are gone. `feedback.json` keeps the lines they were written on.
+- **Changes**: the server sends a `changed` notification, with `what` (`sessions`, `session`) and `session`, within about a second of a change on disk to what it last reported. The client then asks again.
 
 ### Clean Guarantees
 

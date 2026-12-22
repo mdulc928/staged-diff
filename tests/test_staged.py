@@ -6,11 +6,13 @@ import json
 import marshal
 import os
 from pathlib import Path
+import queue
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -41,7 +43,7 @@ exec(code, {'__name__': '__main__', '__file__': source, '__builtins__': __builti
 '''
 SHIM_TEMPLATES = {
     # A regular-file `staged` shadows any real install: uninstall only removes symlinks to the checkout.
-    'staged': '#!/bin/sh\nexec {python} {launcher} {script} {cache} "$@"\n',
+    'staged': '#!/bin/sh\nexec "{python}" "{launcher}" "{script}" "{cache}" "$@"\n',
     # A fake npm keeps tests from inspecting or uninstalling a real global package.
     'npm': '#!/bin/sh\nif [ "$1" = root ]; then echo {npm_root}; exit 0; fi\necho "npm is disabled in tests" >&2\nexit 1\n',
 }
@@ -5547,6 +5549,223 @@ class TestSandboxEntries(unittest.TestCase):
         staged.add_sandbox_link(self.session, 'node_modules')
         shutil.rmtree(self.session.directory)
         self.assertTrue(package.is_file())
+
+
+class ServeClient:
+    """A `staged serve` process and the few lines an editor needs to talk to it."""
+
+    def __init__(self, case):
+        support = _Support.ensure()
+        self.process = subprocess.Popen(
+            [sys.executable, str(support.launcher), str(SCRIPT), str(support.cache), 'serve'], cwd=str(case.repo),
+            env=case.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.messages = queue.Queue()
+        self.notices = []
+        self.next_id = 0
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+        case.addCleanup(self.close)
+
+    def _read(self):
+        for line in iter(self.process.stdout.readline, b''):
+            self.messages.put(json.loads(line.decode('utf-8')))
+
+    def raw(self, data):
+        self.process.stdin.write(data + b'\n')
+        self.process.stdin.flush()
+
+    def receive(self):
+        return self.messages.get(timeout=20)
+
+    def request(self, method, **params):
+        """The whole response, so a test can look at the error too."""
+        self.next_id += 1
+        self.raw(json.dumps({'jsonrpc': '2.0', 'id': self.next_id, 'method': method, 'params': params}).encode())
+        while True:
+            message = self.receive()
+            if message.get('id') == self.next_id:
+                return message
+            self.notices.append(message)
+
+    def call(self, method, **params):
+        response = self.request(method, **params)
+        if 'error' in response:
+            raise AssertionError('{}: {}'.format(method, response['error']))
+        return response['result']
+
+    def close(self):
+        if not self.process.stdin.closed:
+            self.process.stdin.close()
+        try:
+            self.process.wait(timeout=20)
+        finally:
+            if self.process.poll() is None:
+                self.process.kill()
+                self.process.wait()
+            self.reader.join(timeout=20)
+            self.process.stdout.close()
+            self.process.stderr.close()
+        return self.process.returncode
+
+
+class ServeTests(unittest.TestCase):
+    setUp, init, propose, manifest, run_cli, git = (
+        CLI.setUp, CLI.init, CLI.propose, CLI.manifest, CLI.run_cli, CLI.git)
+
+    def two_hunks(self):
+        """existing.txt with two separate proposed hunks; returns the staged path."""
+        (self.repo / 'existing.txt').write_bytes(b'one\ntwo\nthree\nfour\nfive\n')
+        return self.propose(text='ONE\ntwo\nthree\nfour\nFIVE\nsix\n')
+
+    def test_lists_and_loads_sessions(self):
+        self.propose()
+        self.propose(rel='src/new.py', text='x = 1\n')
+        client = ServeClient(self)
+        self.assertEqual(client.call('hello')['protocol'], staged.SERVE_PROTOCOL)
+        listed = client.call('sessions')
+        self.assertEqual([(r['session'], r['open_comments']) for r in listed['sessions']], [('session-a', 0)])
+        self.assertEqual(listed['active'], 'session-a')
+        loaded = client.call('session', session='session-a')
+        self.assertEqual({f['path']: (f['status'], f['added'], f['removed']) for f in loaded['files']},
+                         {'existing.txt': ('MODIFIED', 1, 1), 'src/new.py': ('NEW FILE', 1, 0)})
+        self.assertIsNone(loaded['undo'])
+        self.assertEqual(client.close(), 0)
+
+    def test_reports_no_active_session(self):
+        self.assertEqual(ServeClient(self).call('sessions'), {'sessions': [], 'active': None})
+
+    def test_diff_applies_and_pulls_one_hunk(self):
+        path = self.two_hunks()
+        client = ServeClient(self)
+        target = {'session': 'session-a', 'file': 'existing.txt'}
+        diff = client.call('diff', **target)
+        self.assertTrue(diff['partial'])
+        self.assertEqual([(h['workspace_start'], h['workspace_lines'], h['staged_start'], h['staged_lines'])
+                          for h in diff['hunks']],
+                         [(1, ['one'], 1, ['ONE']), (5, ['five'], 5, ['FIVE', 'six'])])
+        client.call('apply', hunk=1, version=diff['version'], **target)
+        self.assertEqual((self.repo / 'existing.txt').read_bytes(), b'one\ntwo\nthree\nfour\nFIVE\nsix\n')
+        stale = client.request('pull', hunk=0, version=diff['version'], **target)['error']
+        self.assertEqual(stale['code'], staged.SERVE_ERROR)
+        self.assertIn('changed since', stale['message'])
+        client.call('pull', hunk=0, version=client.call('diff', **target)['version'], **target)
+        self.assertEqual(path.read_bytes(), b'one\ntwo\nthree\nfour\nFIVE\nsix\n')
+        self.assertEqual(client.call('session', session='session-a')['undo'],
+                         {'target': 'staging', 'paths': ['existing.txt']})
+        self.assertEqual(client.call('undo', session='session-a')['target'], 'staging')
+        self.assertEqual(client.call('undo', session='session-a')['target'], 'workspace')
+        self.assertEqual((self.repo / 'existing.txt').read_bytes(), b'one\ntwo\nthree\nfour\nfive\n')
+
+    def test_whole_file_changes_have_no_partial_hunks(self):
+        self.propose(rel='moved.txt')
+        self.manifest({'moved.txt': 'existing.txt'})
+        client = ServeClient(self)
+        diff = client.call('diff', session='session-a', file='moved.txt')
+        self.assertFalse(diff['partial'])
+        self.assertEqual(diff['hunks'][0]['workspace_lines'], ['original'])
+
+    def test_binary_files_have_no_hunks(self):
+        (self.init() / 'blob.bin').write_bytes(b'\x00\x01')
+        diff = ServeClient(self).call('diff', session='session-a', file='blob.bin')
+        self.assertEqual((diff['binary'], diff['partial'], diff['hunks']), (True, False, []))
+
+    def test_apply_all_and_clean_ask_before_acting(self):
+        self.propose()
+        self.git('checkout', '-qb', 'elsewhere')
+        client = ServeClient(self)
+        refused = client.request('apply', session='session-a')['error']
+        self.assertEqual(refused['code'], staged.SERVE_CONFIRM)
+        self.assertIn('elsewhere', refused['message'])
+        self.assertNotIn('--yes', refused['message'])
+        self.assertEqual((self.repo / 'existing.txt').read_bytes(), b'original\n')
+        applied = client.call('apply', session='session-a', yes=True)
+        self.assertEqual(applied['applied'], [{'path': 'existing.txt', 'status': 'APPLIED'}])
+        self.propose(text='again\n')
+        self.assertEqual(client.request('clean', session='session-a', file='existing.txt')['error']['code'],
+                         staged.SERVE_CONFIRM)
+        client.call('clean', session='session-a', file='existing.txt', yes=True)
+        self.assertEqual(client.call('session', session='session-a')['files'], [])
+        self.assertEqual(client.request('clean', session='session-a', yes=True)['error']['code'], -32602)
+        client.call('clean', session='session-a', whole=True, yes=True)
+        self.assertFalse((self.root / 'session-a').exists())
+
+    def test_protected_branch_is_refused(self):
+        self.two_hunks()
+        self.run_cli('set', '--protected-branch', TEMPLATE_BRANCH)
+        client = ServeClient(self)
+        target = {'session': 'session-a', 'file': 'existing.txt', 'yes': True}
+        version = client.call('diff', session='session-a', file='existing.txt')['version']
+        for extra in ({}, {'hunk': 0, 'version': version}):
+            self.assertIn('Protected branch', client.request('apply', **dict(target, **extra))['error']['message'])
+
+    def test_comment_lifecycle_and_prompts(self):
+        self.two_hunks()
+        client = ServeClient(self)
+        first = client.call('comment.add', session='session-a', file='existing.txt', start_line=5, end_line=6,
+                            comment='Why six?')
+        second = client.call('comment.add', session='session-a', file='existing.txt', start_line=1, side='workspace',
+                             select='on', comment='Keep this.')
+        self.assertEqual((first['selected_text'], second['snippet_focus']), ('FIVE\nsix', 'on'))
+        client.call('comment.edit', session='session-a', id='fb-1', comment='Why add six?')
+        both = client.call('prompt', session='session-a')['text']
+        self.assertIn('Why add six?', both)
+        self.assertIn('Keep this.', both)
+        client.call('comment.resolve', session='session-a', id='fb-1')
+        self.assertEqual(client.call('comment.resolve', session='session-a', id='fb-1'), {'comments': []})
+        self.assertNotIn('Why add six?', client.call('prompt', session='session-a')['text'])
+        one = client.call('prompt', session='session-a', id='fb-1')['text']  # a chosen comment copies even when resolved
+        self.assertIn('Why add six?', one)
+        self.assertNotIn('Keep this.', one)
+        self.assertIn('Unknown feedback', client.request('prompt', session='session-a', id='fb-9')['error']['message'])
+        client.call('comment.resolve', session='session-a', id='fb-1', resolved=False)
+        client.call('comment.delete', session='session-a', id='fb-2')
+        self.assertEqual([(c['id'], c['status']) for c in client.call('session', session='session-a')['comments']],
+                         [('fb-1', 'open')])
+
+    def test_comments_follow_their_lines(self):
+        path = self.two_hunks()
+        client = ServeClient(self)
+        client.call('comment.add', session='session-a', file='existing.txt', start_line=2, end_line=3, comment='Here.')
+        path.write_bytes(b'zero\nONE\ntwo\nthree\n')
+        def where():
+            item = client.call('session', session='session-a')['comments'][0]
+            return item['start_line'], item['current_start'], item['current_end'], item['outdated']
+        self.assertEqual(where(), (2, 3, 4, False))
+        path.write_bytes(b'gone\n')
+        self.assertEqual(where(), (2, 1, 1, True))
+
+    def test_bad_requests_leave_the_server_running(self):
+        self.propose()
+        client = ServeClient(self)
+        for data, code in ((b'{nope', -32700), (b'[]', -32600), (b'\xff\xfe', -32700)):
+            client.raw(data)
+            self.assertEqual(client.receive()['error']['code'], code)
+        self.assertEqual(client.request('nope')['error']['code'], -32601)
+        self.assertEqual(client.request('session')['error']['code'], -32602)
+        self.assertEqual(client.request('diff', session='session-a', file=3)['error']['code'], -32602)
+        # Exact paths only: the CLI would match this to existing.txt.
+        self.assertIn('Not a proposed file', client.request('diff', session='session-a', file='exist')['error']['message'])
+        self.assertIn('Not a proposed file',
+                      client.request('comment.add', session='session-a', file='../x', start_line=1, comment='c')['error']['message'])
+        self.assertEqual(client.call('hello')['protocol'], staged.SERVE_PROTOCOL)
+
+    def test_notifies_when_the_loaded_session_changes(self):
+        path = self.propose()
+        client = ServeClient(self)
+        client.call('sessions')
+        client.call('session', session='session-a')
+        path.write_bytes(b'revised at once\n')  # before the first poll
+        self.assertEqual(client.receive(), {'jsonrpc': '2.0', 'method': 'changed',
+                                            'params': {'what': ['session'], 'session': 'session-a'}})
+        client.call('session', session='session-a')
+        time.sleep(2.5 * staged.SERVE_POLL_SECONDS)
+        client.call('hello')
+        self.assertEqual(client.notices, [])  # nothing changed since, so nothing was announced
+        (self.repo / 'existing.txt').write_bytes(b'edited in the workspace\n')
+        self.assertEqual(client.receive()['params']['what'], ['session'])
+        self.init('session-b')
+        self.assertIn('sessions', client.receive()['params']['what'])
+
 
 if __name__ == '__main__':
     unittest.main()
