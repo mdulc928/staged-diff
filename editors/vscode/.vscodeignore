@@ -1,0 +1,4 @@
+test/**
+jsconfig.json
+node_modules/**
+*.vsix

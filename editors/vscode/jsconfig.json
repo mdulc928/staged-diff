@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "module": "node16",
+    "moduleResolution": "node16",
+    "target": "es2022",
+    "lib": ["es2022"],
+    "types": ["node", "vscode"],
+    "checkJs": true,
+    "strict": true,
+    "noEmit": true
+  },
+  "include": ["extension.js", "lib/*.js"]
+}

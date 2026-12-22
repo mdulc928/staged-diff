@@ -1,0 +1,178 @@
+// What the extension knows about the loaded session, kept in step with `staged serve`.
+const fs = require('node:fs');
+const vscode = require('vscode');
+const { Client, ServerError } = require('./client');
+const { asOpened } = require('./lines');
+
+/** @typedef {import('./lines').Hunk} Hunk */
+/** @typedef {import('./lines').Side} Side */
+/** @typedef {{path: string, original: string, status: string, summary: string, staged: string | null, workspace: string, added: number, removed: number}} ProposedFile */
+/** @typedef {{id: string, file: string, side: Side, comment: string, status: 'open' | 'resolved', current_start: number, current_end: number, outdated: boolean, created_at: number}} Feedback */
+/** @typedef {{session: string, branch: string | null, reverse: boolean, summary: string, intent: {text: string, refs: string[]}, files: ProposedFile[], comments: Feedback[], undo: {target: string, paths: string[]} | null}} LoadedSession */
+/** @typedef {{session: string, changes: number, branch: string | null, reverse: boolean, summary: string, intent: {text: string, refs: string[]}, open_comments: number}} SessionRow */
+/** @typedef {{path: string, version: string, binary: boolean, partial: boolean, hunks: Hunk[]}} FileDiff */
+/** @typedef {{file: ProposedFile, side: Side}} Place */
+/** @typedef {'starting' | 'ready' | 'failed' | 'noFolder'} State */
+
+/** Workspace state key for the session chosen in the switcher. */
+const CHOSEN = 'staged.session';
+
+/** The loaded session and its diffs; fires `onDidChange` after every reload. */
+class Model {
+  /**
+   * @param {vscode.Memento} memory
+   * @param {vscode.LogOutputChannel} log
+   * @param {() => string} command the CLI to run
+   */
+  constructor(memory, log, command) {
+    this.memory = memory;
+    this.command = command;
+    this.log = log;
+    /** @type {vscode.EventEmitter<void>} */
+    this.changed = new vscode.EventEmitter();
+    this.onDidChange = this.changed.event;
+    /** @type {State} */
+    this.state = 'starting';
+    /** @type {SessionRow[]} */
+    this.sessions = [];
+    /** @type {LoadedSession | undefined} */
+    this.session = undefined;
+    /** @type {Map<string, Promise<FileDiff>>} */
+    this.diffs = new Map();
+    /** @type {Map<string, Place>} */
+    this.places = new Map();
+    /** @type {Client | undefined} */
+    this.client = undefined;
+    /** @type {Promise<void> | undefined} */
+    this.running = undefined;
+    this.again = false;
+    this.connect();
+  }
+
+  /** Points the model at the first workspace folder and the configured CLI. */
+  connect() {
+    this.client?.dispose();
+    this.client = undefined;
+    const folder = vscode.workspace.workspaceFolders?.find((item) => item.uri.scheme === 'file');
+    if (!folder) return;
+    this.folder = folder.uri.fsPath;
+    this.realFolder = fs.realpathSync(this.folder);
+    this.client = new Client({
+      command: this.command(),
+      cwd: this.folder,
+      log: (text) => this.log.info(text),
+      onChanged: () => void this.refresh(),
+    });
+  }
+
+  /** Reloads from disk. Calls made during a reload share one more reload after it. */
+  refresh() {
+    if (this.running) {
+      this.again = true;
+      return this.running;
+    }
+    this.running = (async () => {
+      do {
+        this.again = false;
+        await this.load();
+      } while (this.again);
+    })().finally(() => { this.running = undefined; });
+    return this.running;
+  }
+
+  /** One reload; failures become the `failed` state instead of a rejection. */
+  async load() {
+    try {
+      if (!this.client) {
+        this.state = 'noFolder';
+        this.session = undefined;
+      } else {
+        const { sessions, active } = await this.client.request('sessions');
+        this.sessions = sessions;
+        /** @param {string | undefined} id */
+        const known = (id) => (this.sessions.some((row) => row.session === id) ? id : undefined);
+        // Stay on the session under review; an agent starting another one must not swap it out.
+        const id = known(this.memory.get(CHOSEN)) || known(this.session?.session) || active;
+        this.session = id ? await this.client.request('session', { session: id }) : undefined;
+        this.state = 'ready';
+      }
+    } catch (error) {
+      this.log.error(String(error));
+      if (error instanceof ServerError || !this.session) {
+        this.state = 'failed';
+        this.session = undefined;
+        this.failure = /** @type {Error} */ (error).message;
+      }
+    }
+    this.diffs.clear();
+    this.places.clear();
+    for (const file of this.session?.files || []) {
+      this.places.set(this.uri(file, 'workspace').toString(), { file, side: 'workspace' });
+      if (file.staged) this.places.set(this.uri(file, 'staged').toString(), { file, side: 'staged' });
+    }
+    this.changed.fire();
+  }
+
+  /** @param {string} id */
+  async choose(id) {
+    await this.memory.update(CHOSEN, id);
+    await this.refresh();
+  }
+
+  /**
+   * Sends a request about the loaded session.
+   * @param {string} method
+   * @param {Record<string, unknown>} [params]
+   * @returns {Promise<any>}
+   */
+  request(method, params = {}) {
+    if (!this.client || !this.session) return Promise.reject(new Error('No staged session is loaded.'));
+    return this.client.request(method, { session: this.session.session, ...params });
+  }
+
+  /**
+   * One file's hunks, asked for once per reload.
+   * @param {ProposedFile} file
+   * @returns {Promise<FileDiff>}
+   */
+  diff(file) {
+    let diff = this.diffs.get(file.path);
+    if (!diff) {
+      diff = this.request('diff', { file: file.path });
+      this.diffs.set(file.path, diff);
+      // A failure must not stay cached; callers still see it on the promise they hold.
+      diff.catch(() => this.diffs.delete(file.path));
+    }
+    return diff;
+  }
+
+  /**
+   * The document for one side of a file, whether or not it exists.
+   * @param {ProposedFile} file
+   * @param {Side} side
+   */
+  uri(file, side) {
+    if (side === 'staged') return vscode.Uri.file(file.staged || file.workspace);
+    return vscode.Uri.file(asOpened(file.workspace, this.realFolder || '', this.folder || ''));
+  }
+
+  /**
+   * The proposed file and side a document shows, if any.
+   * @param {vscode.Uri | undefined} uri
+   */
+  place(uri) {
+    return uri && this.places.get(uri.toString());
+  }
+
+  /** @param {string} path */
+  file(path) {
+    return this.session?.files.find((file) => file.path === path);
+  }
+
+  dispose() {
+    this.client?.dispose();
+    this.changed.dispose();
+  }
+}
+
+module.exports = { Model };

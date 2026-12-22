@@ -19,6 +19,7 @@ For a high-level summary, see [README.md](README.md). This guide covers the comp
 - [Managing Sessions](#managing-sessions)
 - [Reviewing Changes](#reviewing-changes)
 - [Interactive Terminal Diff TUI](#interactive-terminal-diff-tui)
+- [Reviewing in VS Code](#reviewing-in-vs-code)
 - [Managing Feedback & AI Agent Handoff](#managing-feedback--ai-agent-handoff)
 - [Zero-Replication Formatting, Linting & Ephemeral Sandbox](#zero-replication-formatting-linting--ephemeral-sandbox)
 - [Applying Changes, 3-Way Merge & Rollback (Undo)](#applying-changes-3-way-merge--rollback-undo)
@@ -644,6 +645,12 @@ To take less than a hunk, select lines with `v` and press `a` (or `o` to pull). 
 
 ---
 
+## Reviewing in VS Code
+
+The extension in [`editors/vscode`](editors/vscode/README.md) reviews sessions inside the editor: hunks marked in workspace files, a peek or a full diff for each, inline comments, a session switcher, and apply, pull, undo and discard. It runs `staged serve` for the open folder and reloads when the session changes on disk. Comments are the same `feedback.json` that `staged tui` and `staged feedback` use.
+
+---
+
 ## Managing Feedback & AI Agent Handoff
 
 Review comments created via `staged tui` or the CLI are persisted in `<session>/feedback.json` (a managed session metadata file).
@@ -1055,6 +1062,7 @@ Every command accepts these, but a command's help lists only the ones that chang
 | `reset-base`         | `[-s <id>]`, `[--json]`                                              | Remove the base pinned with `use --base`                          |
 | `diff`               | `-f <f>`, `--all`, `-a`, `-c`, `-ac`, `--between <a> <b>`, `[--left <side>]`, `[--json]` | Review or apply visual diffs in editor; `--left` picks the side shown first; `--json` with the overview, `-a` or `-c` |
 | `compose`            | `[prefix ...]`, `[--base <dir>\|--base-rev <rev>]`, `[--json]`       | Check that reversed sessions split one change cleanly             |
+| `serve`              | `[-s <id>]`, `[--root <p>]`                                          | Serve sessions, diffs and feedback to an editor extension over stdio |
 | `apply`              | `-f <f>`, `--all`, `[--force]`, `[-y]`, `[--json]`                   | Apply complete staged files to workspace                          |
 | `path`               | `-f <f>`, `[-w\|--meta\|--sandbox]`, `[-s <id>]`                      | Print the absolute path of the staged copy, workspace original, session file or sandbox entry |
 | `open`               | `-f <f>`, `[-w\|--meta\|--sandbox]`, `[-s <id>]`                      | Open the same files in your editor                                |

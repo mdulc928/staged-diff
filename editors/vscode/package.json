@@ -1,0 +1,800 @@
+{
+  "name": "staged-vscode",
+  "displayName": "Staged",
+  "description": "Review, comment on and apply staged agent proposals inside VS Code.",
+  "version": "0.1.0",
+  "publisher": "melchi",
+  "license": "MIT",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mdulc928/staged-diff.git",
+    "directory": "editors/vscode"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "SCM Providers",
+    "Other"
+  ],
+  "keywords": [
+    "ai",
+    "agent",
+    "diff",
+    "review",
+    "staged"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "virtualWorkspaces": false,
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Staged runs the staged CLI and changes workspace files."
+    }
+  },
+  "contributes": {
+    "configuration": {
+      "title": "Staged",
+      "properties": {
+        "staged.path": {
+          "type": "string",
+          "default": "staged",
+          "scope": "machine",
+          "description": "The staged CLI to run: a command on PATH or an absolute path. It must have the serve command."
+        },
+        "staged.inlineHunks": {
+          "type": "boolean",
+          "default": true,
+          "description": "Mark proposed hunks in workspace files, with actions above each one."
+        }
+      }
+    },
+    "configurationDefaults": {
+      "workbench.colorCustomizations": {
+        "editorCommentsWidget.replyInputBackground": "#00000000"
+      }
+    },
+    "commands": [
+      {
+        "command": "staged.switchSession",
+        "title": "Switch Session…",
+        "category": "Staged",
+        "icon": "$(arrow-swap)"
+      },
+      {
+        "command": "staged.refresh",
+        "title": "Refresh",
+        "category": "Staged",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "staged.openDiff",
+        "title": "Open Diff",
+        "category": "Staged",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "staged.openWorkspaceFile",
+        "title": "Open Workspace File",
+        "category": "Staged",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "staged.openStagedFile",
+        "title": "Open Staged File",
+        "category": "Staged",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "staged.applyFile",
+        "title": "Apply File",
+        "category": "Staged",
+        "icon": "$(check)"
+      },
+      {
+        "command": "staged.applyAll",
+        "title": "Apply All Files",
+        "category": "Staged",
+        "icon": "$(check-all)"
+      },
+      {
+        "command": "staged.applyHunk",
+        "title": "Apply Hunk",
+        "category": "Staged",
+        "icon": "$(check)"
+      },
+      {
+        "command": "staged.pullFile",
+        "title": "Pull Workspace File into Session",
+        "category": "Staged",
+        "icon": "$(arrow-down)"
+      },
+      {
+        "command": "staged.pullHunk",
+        "title": "Keep Workspace Side of Hunk",
+        "category": "Staged",
+        "icon": "$(arrow-down)"
+      },
+      {
+        "command": "staged.undo",
+        "title": "Undo Last Apply or Pull",
+        "category": "Staged",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "staged.discardFile",
+        "title": "Discard Proposed File",
+        "category": "Staged",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "staged.discardSession",
+        "title": "Discard Session",
+        "category": "Staged",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "staged.nextHunk",
+        "title": "Next Hunk",
+        "category": "Staged",
+        "icon": "$(arrow-down)"
+      },
+      {
+        "command": "staged.previousHunk",
+        "title": "Previous Hunk",
+        "category": "Staged",
+        "icon": "$(arrow-up)"
+      },
+      {
+        "command": "staged.toggleInline",
+        "title": "Toggle Inline Hunks in Workspace Files",
+        "category": "Staged",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "staged.toggleHunk",
+        "title": "Peek Hunk",
+        "category": "Staged",
+        "icon": "$(unfold)"
+      },
+      {
+        "command": "staged.peekFile",
+        "title": "Peek Changes",
+        "category": "Staged",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "staged.openHunkDiff",
+        "title": "Open Full Diff",
+        "category": "Staged",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "staged.comment",
+        "title": "Comment on Selection",
+        "category": "Staged",
+        "icon": "$(comment)"
+      },
+      {
+        "command": "staged.commentHunk",
+        "title": "Comment on Hunk",
+        "category": "Staged",
+        "icon": "$(comment)"
+      },
+      {
+        "command": "staged.comment.submit",
+        "title": "Add Feedback",
+        "category": "Staged",
+        "enablement": "!commentIsEmpty"
+      },
+      {
+        "command": "staged.comment.save",
+        "title": "Save",
+        "category": "Staged"
+      },
+      {
+        "command": "staged.comment.cancel",
+        "title": "Cancel",
+        "category": "Staged"
+      },
+      {
+        "command": "staged.comment.edit",
+        "title": "Edit Feedback",
+        "category": "Staged",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "staged.comment.resolve",
+        "title": "Resolve Feedback",
+        "category": "Staged",
+        "icon": "$(pass)"
+      },
+      {
+        "command": "staged.comment.reopen",
+        "title": "Reopen Feedback",
+        "category": "Staged",
+        "icon": "$(issue-reopened)"
+      },
+      {
+        "command": "staged.comment.delete",
+        "title": "Delete Feedback",
+        "category": "Staged",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "staged.comment.copy",
+        "title": "Copy Feedback for Agent",
+        "category": "Staged",
+        "icon": "$(copy)"
+      },
+      {
+        "command": "staged.comment.reveal",
+        "title": "Go to Feedback",
+        "category": "Staged",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "staged.copyAll",
+        "title": "Copy All Open Feedback for Agent",
+        "category": "Staged",
+        "icon": "$(copy)"
+      },
+      {
+        "command": "staged.copyFile",
+        "title": "Copy Open Feedback on File for Agent",
+        "category": "Staged",
+        "icon": "$(copy)"
+      },
+      {
+        "command": "staged.resolveAll",
+        "title": "Resolve All Feedback",
+        "category": "Staged",
+        "icon": "$(pass-filled)"
+      },
+      {
+        "command": "staged.showSummary",
+        "title": "Show Intent and Summaries",
+        "category": "Staged",
+        "icon": "$(info)"
+      },
+      {
+        "command": "staged.runCommand",
+        "title": "Run CLI Command…",
+        "category": "Staged",
+        "icon": "$(terminal)"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "staged",
+          "title": "Staged",
+          "icon": "media/staged.svg"
+        }
+      ]
+    },
+    "views": {
+      "staged": [
+        {
+          "id": "staged.files",
+          "name": "Proposed Changes"
+        },
+        {
+          "id": "staged.feedback",
+          "name": "Feedback"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "staged.files",
+        "when": "staged.state == ready && !staged.hasSession",
+        "contents": "No staged session for this workspace. Ask your agent to /stage a change and it appears here."
+      },
+      {
+        "view": "staged.files",
+        "when": "staged.state == noFolder",
+        "contents": "Open a folder to review its staged sessions."
+      },
+      {
+        "view": "staged.files",
+        "when": "staged.state == failed",
+        "contents": "The staged CLI could not be started.\n[Try Again](command:staged.refresh)\n[Set CLI Path](command:workbench.action.openSettings?%5B%22staged.path%22%5D)"
+      },
+      {
+        "view": "staged.files",
+        "when": "staged.state == ready && staged.hasSession",
+        "contents": "This session has no proposed changes."
+      },
+      {
+        "view": "staged.feedback",
+        "when": "staged.hasSession",
+        "contents": "No feedback yet. Select code in a proposed file and run \"Staged: Comment on Selection\"."
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "staged.switchSession",
+        "key": "ctrl+' s",
+        "mac": "cmd+' s",
+        "when": "staged.state == ready"
+      },
+      {
+        "command": "staged.comment",
+        "key": "ctrl+' c",
+        "mac": "cmd+' c",
+        "when": "editorTextFocus && resource in staged.resources"
+      },
+      {
+        "command": "staged.copyAll",
+        "key": "ctrl+' y",
+        "mac": "cmd+' y",
+        "when": "staged.hasSession"
+      },
+      {
+        "command": "staged.nextHunk",
+        "key": "ctrl+' n",
+        "mac": "cmd+' n",
+        "when": "editorTextFocus && resource in staged.resources"
+      },
+      {
+        "command": "staged.previousHunk",
+        "key": "ctrl+' p",
+        "mac": "cmd+' p",
+        "when": "editorTextFocus && resource in staged.resources"
+      },
+      {
+        "command": "staged.applyHunk",
+        "key": "ctrl+' a",
+        "mac": "cmd+' a",
+        "when": "editorTextFocus && resource in staged.resources"
+      },
+      {
+        "command": "staged.pullHunk",
+        "key": "ctrl+' o",
+        "mac": "cmd+' o",
+        "when": "editorTextFocus && resource in staged.resources"
+      },
+      {
+        "command": "staged.toggleHunk",
+        "key": "ctrl+' v",
+        "mac": "cmd+' v",
+        "when": "editorTextFocus && resource in staged.resources"
+      },
+      {
+        "command": "staged.openDiff",
+        "key": "ctrl+' d",
+        "mac": "cmd+' d",
+        "when": "resource in staged.resources"
+      },
+      {
+        "command": "staged.peekFile",
+        "key": "ctrl+' f",
+        "mac": "cmd+' f",
+        "when": "resource in staged.resources"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "staged.openDiff",
+          "when": "resource in staged.resources"
+        },
+        {
+          "command": "staged.openWorkspaceFile",
+          "when": "resource in staged.resources"
+        },
+        {
+          "command": "staged.openStagedFile",
+          "when": "resource in staged.resources"
+        },
+        {
+          "command": "staged.applyFile",
+          "when": "resource in staged.resources"
+        },
+        {
+          "command": "staged.applyAll",
+          "when": "staged.hasSession"
+        },
+        {
+          "command": "staged.applyHunk",
+          "when": "resource in staged.resources"
+        },
+        {
+          "command": "staged.pullFile",
+          "when": "resource in staged.resources"
+        },
+        {
+          "command": "staged.pullHunk",
+          "when": "resource in staged.resources"
+        },
+        {
+          "command": "staged.undo",
+          "when": "staged.hasSession"
+        },
+        {
+          "command": "staged.discardFile",
+          "when": "resource in staged.resources"
+        },
+        {
+          "command": "staged.discardSession",
+          "when": "staged.hasSession"
+        },
+        {
+          "command": "staged.nextHunk",
+          "when": "resource in staged.resources"
+        },
+        {
+          "command": "staged.previousHunk",
+          "when": "resource in staged.resources"
+        },
+        {
+          "command": "staged.toggleHunk",
+          "when": "resource in staged.resources"
+        },
+        {
+          "command": "staged.comment",
+          "when": "resource in staged.resources"
+        },
+        {
+          "command": "staged.commentHunk",
+          "when": "resource in staged.resources"
+        },
+        {
+          "command": "staged.comment.submit",
+          "when": "false"
+        },
+        {
+          "command": "staged.comment.save",
+          "when": "false"
+        },
+        {
+          "command": "staged.comment.cancel",
+          "when": "false"
+        },
+        {
+          "command": "staged.comment.edit",
+          "when": "false"
+        },
+        {
+          "command": "staged.comment.resolve",
+          "when": "false"
+        },
+        {
+          "command": "staged.comment.reopen",
+          "when": "false"
+        },
+        {
+          "command": "staged.comment.delete",
+          "when": "false"
+        },
+        {
+          "command": "staged.comment.copy",
+          "when": "false"
+        },
+        {
+          "command": "staged.comment.reveal",
+          "when": "false"
+        },
+        {
+          "command": "staged.copyAll",
+          "when": "staged.hasSession"
+        },
+        {
+          "command": "staged.copyFile",
+          "when": "resource in staged.resources"
+        },
+        {
+          "command": "staged.resolveAll",
+          "when": "staged.hasSession"
+        },
+        {
+          "command": "staged.showSummary",
+          "when": "staged.hasSession"
+        },
+        {
+          "command": "staged.runCommand",
+          "when": "staged.hasSession"
+        },
+        {
+          "command": "staged.peekFile",
+          "when": "resource in staged.resources"
+        },
+        {
+          "command": "staged.openHunkDiff",
+          "when": "false"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "staged.switchSession",
+          "when": "view == staged.files",
+          "group": "navigation@1"
+        },
+        {
+          "command": "staged.applyAll",
+          "when": "view == staged.files && staged.hasSession",
+          "group": "navigation@2"
+        },
+        {
+          "command": "staged.showSummary",
+          "when": "view == staged.files && staged.hasSession",
+          "group": "navigation@3"
+        },
+        {
+          "command": "staged.refresh",
+          "when": "view == staged.files",
+          "group": "navigation@4"
+        },
+        {
+          "command": "staged.undo",
+          "when": "view == staged.files && staged.canUndo",
+          "group": "1_session@1"
+        },
+        {
+          "command": "staged.toggleInline",
+          "when": "view == staged.files",
+          "group": "1_session@2"
+        },
+        {
+          "command": "staged.runCommand",
+          "when": "view == staged.files && staged.hasSession",
+          "group": "1_session@3"
+        },
+        {
+          "command": "staged.discardSession",
+          "when": "view == staged.files && staged.hasSession",
+          "group": "2_discard@1"
+        },
+        {
+          "command": "staged.copyAll",
+          "when": "view == staged.feedback && staged.openFeedback",
+          "group": "navigation@1"
+        },
+        {
+          "command": "staged.resolveAll",
+          "when": "view == staged.feedback && staged.openFeedback",
+          "group": "1_feedback@1"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "staged.peekFile",
+          "when": "view == staged.files && viewItem =~ /^file/",
+          "group": "inline@1"
+        },
+        {
+          "command": "staged.peekFile",
+          "when": "view == staged.files && viewItem =~ /^file/",
+          "group": "1_open@0"
+        },
+        {
+          "command": "staged.openWorkspaceFile",
+          "when": "view == staged.files && viewItem =~ /^file/",
+          "group": "inline@2"
+        },
+        {
+          "command": "staged.discardFile",
+          "when": "view == staged.files && viewItem =~ /^file/",
+          "group": "inline@3"
+        },
+        {
+          "command": "staged.applyFile",
+          "when": "view == staged.files && viewItem =~ /^file.*pending/",
+          "group": "inline@4"
+        },
+        {
+          "command": "staged.openDiff",
+          "when": "view == staged.files && viewItem =~ /^file/",
+          "group": "1_open@1"
+        },
+        {
+          "command": "staged.openWorkspaceFile",
+          "when": "view == staged.files && viewItem =~ /^file/",
+          "group": "1_open@2"
+        },
+        {
+          "command": "staged.openStagedFile",
+          "when": "view == staged.files && viewItem =~ /^file/",
+          "group": "1_open@3"
+        },
+        {
+          "command": "staged.applyFile",
+          "when": "view == staged.files && viewItem =~ /^file.*pending/",
+          "group": "2_change@1"
+        },
+        {
+          "command": "staged.pullFile",
+          "when": "view == staged.files && viewItem =~ /^file.*pending/",
+          "group": "2_change@2"
+        },
+        {
+          "command": "staged.copyFile",
+          "when": "view == staged.files && viewItem =~ /commented/",
+          "group": "3_feedback@1"
+        },
+        {
+          "command": "staged.discardFile",
+          "when": "view == staged.files && viewItem =~ /^file/",
+          "group": "4_discard@1"
+        },
+        {
+          "command": "staged.comment.copy",
+          "when": "view == staged.feedback && viewItem =~ /^feedback/",
+          "group": "inline@1"
+        },
+        {
+          "command": "staged.comment.resolve",
+          "when": "view == staged.feedback && viewItem == feedbackOpen",
+          "group": "inline@2"
+        },
+        {
+          "command": "staged.comment.reopen",
+          "when": "view == staged.feedback && viewItem == feedbackResolved",
+          "group": "inline@2"
+        },
+        {
+          "command": "staged.comment.copy",
+          "when": "view == staged.feedback && viewItem =~ /^feedback/",
+          "group": "1@1"
+        },
+        {
+          "command": "staged.comment.resolve",
+          "when": "view == staged.feedback && viewItem == feedbackOpen",
+          "group": "1@2"
+        },
+        {
+          "command": "staged.comment.reopen",
+          "when": "view == staged.feedback && viewItem == feedbackResolved",
+          "group": "1@2"
+        },
+        {
+          "command": "staged.comment.delete",
+          "when": "view == staged.feedback && viewItem =~ /^feedback/",
+          "group": "2@1"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "staged.openDiff",
+          "when": "resource in staged.resources && !isInDiffEditor",
+          "group": "navigation@10"
+        },
+        {
+          "command": "staged.peekFile",
+          "when": "resource in staged.resources && !isInDiffEditor",
+          "group": "staged@0"
+        },
+        {
+          "command": "staged.previousHunk",
+          "when": "resource in staged.resources",
+          "group": "staged@1"
+        },
+        {
+          "command": "staged.nextHunk",
+          "when": "resource in staged.resources",
+          "group": "staged@2"
+        },
+        {
+          "command": "staged.applyFile",
+          "when": "resource in staged.resources",
+          "group": "staged@3"
+        },
+        {
+          "command": "staged.openWorkspaceFile",
+          "when": "resource in staged.resources && isInDiffEditor",
+          "group": "staged@4"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "staged.comment",
+          "when": "resource in staged.resources",
+          "group": "staged@1"
+        },
+        {
+          "command": "staged.applyHunk",
+          "when": "resource in staged.resources",
+          "group": "staged@2"
+        },
+        {
+          "command": "staged.pullHunk",
+          "when": "resource in staged.resources",
+          "group": "staged@3"
+        },
+        {
+          "command": "staged.toggleHunk",
+          "when": "resource in staged.resources && !isInDiffEditor",
+          "group": "staged@4"
+        }
+      ],
+      "comments/commentThread/context": [
+        {
+          "command": "staged.comment.submit",
+          "when": "commentController == staged && commentThreadIsEmpty",
+          "group": "inline"
+        }
+      ],
+      "comments/commentThread/title": [
+        {
+          "command": "staged.applyHunk",
+          "when": "commentController == staged-hunks && commentThread == hunk",
+          "group": "navigation@1"
+        },
+        {
+          "command": "staged.pullHunk",
+          "when": "commentController == staged-hunks && commentThread == hunk",
+          "group": "navigation@2"
+        },
+        {
+          "command": "staged.commentHunk",
+          "when": "commentController == staged-hunks",
+          "group": "navigation@3"
+        },
+        {
+          "command": "staged.openHunkDiff",
+          "when": "commentController == staged-hunks",
+          "group": "navigation@4"
+        }
+      ],
+      "comments/comment/title": [
+        {
+          "command": "staged.comment.copy",
+          "when": "commentController == staged",
+          "group": "inline@1"
+        },
+        {
+          "command": "staged.comment.edit",
+          "when": "commentController == staged",
+          "group": "inline@2"
+        },
+        {
+          "command": "staged.comment.resolve",
+          "when": "commentController == staged && comment == feedbackOpen",
+          "group": "inline@3"
+        },
+        {
+          "command": "staged.comment.reopen",
+          "when": "commentController == staged && comment == feedbackResolved",
+          "group": "inline@3"
+        },
+        {
+          "command": "staged.comment.delete",
+          "when": "commentController == staged",
+          "group": "inline@4"
+        }
+      ],
+      "comments/comment/context": [
+        {
+          "command": "staged.comment.cancel",
+          "when": "commentController == staged",
+          "group": "inline@2"
+        },
+        {
+          "command": "staged.comment.save",
+          "when": "commentController == staged",
+          "group": "inline@1"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "test:vscode": "node test/vscode/run.js",
+    "typecheck": "tsc -p jsconfig.json",
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^18.0.0",
+    "@types/vscode": "1.85.0",
+    "@vscode/vsce": "^4.1.1",
+    "typescript": "^5.9.0"
+  }
+}

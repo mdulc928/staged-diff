@@ -30,6 +30,10 @@ Let's get to it.
 
 **P.S.** I would love to learn what you think, if you'll just leave a comment or send me a message on the social platform of your choice. You can find my links in my profile 🙏.
 
+## In VS Code
+
+The [VS Code extension](editors/vscode/README.md) shows proposed hunks in your workspace files, with inline comments for the agent, a session switcher and buttons to apply, keep or undo.
+
 ## Install and Setup
 
 > Requires **Python 3.8+**.
