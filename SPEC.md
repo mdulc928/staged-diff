@@ -111,7 +111,7 @@ Additional discovery roots are configured via `session_roots`. Discovery is expl
 3. Shell binding saved by `staged use`
 4. Repository configuration (`default_tool`, `default_session` in `.staged.json`)
 5. Global defaults (`state.json`)
-6. Auto-detection (newest session for active workspace; available editor)
+6. Auto-detection (newest session for active workspace, open ones before done ones; available editor)
 
 ### Shell Bindings
 
@@ -189,6 +189,7 @@ Global selection options (`-s`, `-t`, `--root`, `-v`, `-h`) are accepted before 
 | `read\|write\|create\|delete\|path\|open --sandbox -f <path>` | Sandbox Files | Operate on sandbox support files; cannot be combined with `--meta` or `--workspace`; `write --sandbox --from-workspace` seeds from the workspace; writes inside clone entries are allowed, through links they are not |
 | `exec --staging [--cwd <path>] [--sync] -- <cmd>` | Staging Run | Run in `staging/` with only sandbox entries; afterwards discard created non-entry files and revert proposal edits unless `--sync`; incompatible with `--keep-sandbox` |
 | `use --session <id>`     | Bind Shell               | Bind session to current shell process                                       |
+| `done [--reopen]`        | Finish Session           | Record in `session.json` (`done_at`) that the review is finished, or remove it; proposals and feedback stay. Default selection prefers open sessions; `init` on the ID reopens it |
 | `reset-base`             | Reset Base               | Remove the base pinned with `use --base`; baselines come from the workspace again |
 | `migrate --from <id>`    | Migrate                  | Copy staged files and manifest entries between sessions; without `--to`, target the active session in the current workspace or create one |
 | `set [--repo]`           | Save Settings            | Store persistent configuration                                              |
@@ -363,9 +364,11 @@ If a query matches multiple files at any step, resolution halts and outputs all 
 | `sessions` | `all_repos` | `sessions` as in `--sessions --json` plus `open_comments`; `active`, the session the CLI would select, or null |
 | `session` | | The overview JSON plus each file's `original` path, `comments`, `directory`, and `undo` (`target`, `paths`) or null |
 | `diff` | `file` | `hunks` (`index`, `workspace_start`, `workspace_lines`, `staged_start`, `staged_lines`; 1-based), `binary`, `partial`, `version` |
-| `apply` | `file`, `hunk`, `version`, `yes` | Apply everything, one file, or one hunk |
-| `pull` | `file`, `hunk`, `version` | Copy the workspace side of a file or hunk into staging |
+| `apply` | `file`, `hunk` or `lines`, `version`, `yes` | Apply everything, one file, one hunk, or chosen lines |
+| `pull` | `file`, `hunk` or `lines`, `version` | Copy the workspace side of a file, hunk or chosen lines into staging |
+| `edit` | `file`, `hunk`, `version`, `text` | Replace the staged lines of a hunk; `undo` reverts it |
 | `undo` | `yes` | Undo the last apply or pull |
+| `done` | `done` (default true) | Mark the session done or open again |
 | `clean` | one of `file`, `all`, `whole`; `yes` | Discard proposals or the whole session |
 | `comment.add` | `file`, `start_line`, `end_line`, `side`, `select`, `comment` | The new comment |
 | `comment.edit`, `comment.delete` | `id`; `comment` to edit | The changed comments |
@@ -374,7 +377,8 @@ If a query matches multiple files at any step, resolution halts and outputs all 
 
 - **Paths** are exact proposed paths. The server never matches partial names.
 - **Errors** use code 1 for a refusal, 2 for a question to put to the user and repeat with `yes`, and the JSON-RPC codes otherwise. Branch protection and merge conflicts are refusals; there is no `force`.
-- **Hunks** need the `version` from the `diff` they were read from. If either side has changed since, the request is refused and changes nothing. `partial` is false for binary files, renames and deletions, which apply only as whole files.
+- **Lines** are `[side, line]` pairs, spliced as the TUI's side-by-side selection is (see TUI Line Apply and Pull). Lines outside every hunk are ignored; the result's `lines` counts the ones that moved.
+- **Hunks and lines** need the `version` from the `diff` they were read from. If either side has changed since, the request is refused and changes nothing. `partial` is false for binary files, renames and deletions, which apply only as whole files.
 - **Comments** carry `current_start` and `current_end`, where their quoted lines are now, and `outdated` when those lines are gone. `feedback.json` keeps the lines they were written on.
 - **Changes**: the server sends a `changed` notification, with `what` (`sessions`, `session`) and `session`, within about a second of a change on disk to what it last reported. The client then asks again.
 

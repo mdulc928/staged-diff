@@ -5656,6 +5656,46 @@ class ServeTests(unittest.TestCase):
         self.assertEqual(client.call('undo', session='session-a')['target'], 'workspace')
         self.assertEqual((self.repo / 'existing.txt').read_bytes(), b'one\ntwo\nthree\nfour\nfive\n')
 
+    def test_applies_and_pulls_chosen_lines(self):
+        path = self.two_hunks()
+        client = ServeClient(self)
+        target = {'session': 'session-a', 'file': 'existing.txt'}
+        version = client.call('diff', **target)['version']
+        self.assertEqual(client.call('apply', lines=[['staged', 6], ['staged', 2]], version=version, **target)['lines'], 1)
+        self.assertEqual((self.repo / 'existing.txt').read_bytes(), b'one\ntwo\nthree\nfour\nfive\nsix\n')
+        self.assertIn('changed since', client.request('pull', lines=[['staged', 1]], version=version, **target)['error']['message'])
+        version = client.call('diff', **target)['version']
+        self.assertEqual(client.call('pull', lines=[['workspace', 1], ['staged', 1]], version=version, **target)['lines'], 2)
+        self.assertEqual(path.read_bytes(), b'one\ntwo\nthree\nfour\nFIVE\nsix\n')
+        for bad in ({'lines': [['left', 1]]}, {'lines': [['staged', True]]}, {'lines': [['staged', 1]], 'hunk': 0}):
+            self.assertEqual(client.request('apply', version=version, **dict(target, **bad))['error']['code'], -32602)
+
+    def test_edits_the_staged_lines_of_a_hunk(self):
+        path = self.two_hunks()
+        client = ServeClient(self)
+        target = {'session': 'session-a', 'file': 'existing.txt'}
+        def edit(hunk, text):
+            return client.call('edit', hunk=hunk, text=text, version=client.call('diff', **target)['version'], **target)['changed']
+        self.assertFalse(edit(1, 'FIVE\nsix'))
+        self.assertIsNone(client.call('session', session='session-a')['undo'])  # no change, no backup
+        self.assertTrue(edit(1, '5\n\n7'))
+        self.assertEqual(path.read_bytes(), b'ONE\ntwo\nthree\nfour\n5\n\n7\n')
+        self.assertTrue(edit(0, ''))
+        self.assertEqual(path.read_bytes(), b'two\nthree\nfour\n5\n\n7\n')
+        self.assertEqual((self.repo / 'existing.txt').read_bytes(), b'one\ntwo\nthree\nfour\nfive\n')
+        client.call('undo', session='session-a')
+        client.call('undo', session='session-a')
+        self.assertEqual(path.read_bytes(), b'ONE\ntwo\nthree\nfour\nFIVE\nsix\n')
+        self.assertIn('changed since', client.request('edit', hunk=0, text='x', version='old', **target)['error']['message'])
+
+    def test_hunk_edits_keep_line_endings(self):
+        (self.repo / 'existing.txt').write_bytes(b'one\r\ntwo')
+        path = self.propose(text='one\r\nTWO')
+        client = ServeClient(self)
+        target = {'session': 'session-a', 'file': 'existing.txt'}
+        client.call('edit', hunk=0, text='2\n3', version=client.call('diff', **target)['version'], **target)
+        self.assertEqual(path.read_bytes(), b'one\r\n2\r\n3')
+
     def test_whole_file_changes_have_no_partial_hunks(self):
         self.propose(rel='moved.txt')
         self.manifest({'moved.txt': 'existing.txt'})
@@ -5748,6 +5788,31 @@ class ServeTests(unittest.TestCase):
         self.assertIn('Not a proposed file',
                       client.request('comment.add', session='session-a', file='../x', start_line=1, comment='c')['error']['message'])
         self.assertEqual(client.call('hello')['protocol'], staged.SERVE_PROTOCOL)
+
+    def test_done_sessions_step_aside_until_reopened(self):
+        self.propose(key='older')
+        self.propose(key='newer')
+        self.run_cli('use', '--clear')  # init bound this shell, and a binding outranks the default
+        client = ServeClient(self)
+        self.assertEqual(client.call('sessions')['active'], 'newer')
+        self.assertIsInstance(client.call('done', session='newer')['done_at'], float)
+        listed = client.call('sessions')
+        self.assertEqual(listed['active'], 'older')
+        self.assertEqual({r['session']: r['done_at'] is not None for r in listed['sessions']}, {'newer': True, 'older': False})
+        self.assertEqual(len(client.call('session', session='newer')['files']), 1)  # nothing was discarded
+        self.assertIsNone(client.call('done', session='newer', done=False)['done_at'])
+
+    def test_done_command(self):
+        self.propose()
+        env = dict(self.env, STAGED_SHELL_ID='another-shell')
+        self.assertIn('now done', self.run_cli('done', env=env).stdout)
+        self.assertIn('already done', self.run_cli('done', env=env).stdout)
+        self.assertRegex(self.run_cli('--sessions').stdout, r'Done: +\S')
+        self.assertIsNotNone(json.loads(self.run_cli('--json', env=env).stdout)['done_at'])  # the only session still loads
+        self.assertIn('now open', self.run_cli('done', '--reopen', env=env).stdout)
+        self.run_cli('done', '-s', 'session-a')
+        self.init()
+        self.assertIsNone(json.loads(self.run_cli('--sessions', '--json').stdout)[0]['done_at'])
 
     def test_notifies_when_the_loaded_session_changes(self):
         path = self.propose()

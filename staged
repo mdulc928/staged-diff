@@ -58,7 +58,7 @@ DEFAULT_PROTECTED_BRANCHES = []
 STATUS_COLORS = {'APPLIED': '32', 'MERGED': '1;32', 'UNDONE': '1;36', 'MODIFIED': '33', 'NEW FILE': '36',
                  'RENAMED': '35', 'RELOCATED': '35', 'DELETED': '31', 'MISSING': '1;31'}
 STATUS_ORDER = ('MISSING', 'NEW FILE', 'MODIFIED', 'RENAMED', 'RELOCATED', 'DELETED', 'APPLIED')
-COMMANDS = ['read', 'write', 'create', 'copy', 'rename', 'delete', 'summarize', 'intent', 'init', 'diff', 'tui', 'feedback', 'apply', 'undo', 'fmt', 'check', 'exec', 'sandbox', 'link', 'clean', 'path', 'open', 'use', 'set', 'set-tool', 'migrate', 'reset-base', 'compose', 'serve', 'install-skill', 'install-completion', 'install-launcher', 'install-highlighting', 'uninstall']
+COMMANDS = ['read', 'write', 'create', 'copy', 'rename', 'delete', 'summarize', 'intent', 'init', 'diff', 'tui', 'feedback', 'apply', 'undo', 'fmt', 'check', 'exec', 'sandbox', 'link', 'clean', 'path', 'open', 'use', 'set', 'set-tool', 'migrate', 'reset-base', 'done', 'compose', 'serve', 'install-skill', 'install-completion', 'install-launcher', 'install-highlighting', 'uninstall']
 
 
 def is_reserved_windows_name(name):
@@ -339,7 +339,8 @@ class Context:
             return self.find_session(key)
         default = self.setting('default_session')
         sessions = [self.find_session(default)] if default else self.sessions()
-        session = sessions[0] if sessions else None
+        # A finished session is only a fallback; marking it done also makes it the latest to change.
+        session = next((s for s in sessions if s.done_at is None), sessions[0] if sessions else None)
         if notify:
             self.report_deleted_session(session)
         if session is None:
@@ -398,6 +399,22 @@ class Session:
         """A reversed session (staged init --reverse) stages the code from before a change that is
         already in the workspace, so reviews show the workspace change relative to staging."""
         return self.metadata.get('reverse') is True
+
+    @property
+    def done_at(self):
+        """When the reviewer marked this session done, or None while it is open."""
+        value = self.metadata.get('done_at')
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    def set_done(self, done):
+        """Mark the session done or open again; its proposals and feedback stay as they are."""
+        if done == (self.done_at is not None):
+            return False
+        self.metadata.pop('done_at', None)
+        if done:
+            self.metadata['done_at'] = time.time()
+        save_json(self.directory / 'session.json', self.metadata)
+        return True
 
     def ensure_workspace(self):
         if not self.workspace.is_dir():
@@ -1034,7 +1051,7 @@ def session_rows(sessions):
                      'workspace_exists': session.workspace.is_dir(), 'staging': str(session.staging),
                      'changes': count, 'branch': session.metadata.get('branch'),
                      'reverse': session.reversed, 'summary': session.summaries()['session'],
-                     'intent': session.intent()})
+                     'intent': session.intent(), 'done_at': session.done_at})
     return rows
 
 
@@ -1052,6 +1069,8 @@ def list_sessions(sessions, as_json=False):
         print('{}  {}  {}'.format(color(row['session'].ljust(id_width), '1;36'), color(count.ljust(10), '33'),
                                   color(workspace, '1')))
         pairs = [('Staging', row['staging'], '2')]
+        if row['done_at'] is not None:
+            pairs.append(('Done', format_timestamp(row['done_at']), '32'))
         if row['reverse']:
             pairs.append(('Direction', 'reversed: staging holds the code before the workspace change', '35'))
         intent = row['intent']
@@ -1078,6 +1097,7 @@ def overview_data(ctx, session):
     return {'session': session.id, 'workspace': str(session.workspace), 'staging': str(session.staging),
             'tool': ctx.tool().id, 'branch': branch, 'origin_branch': session.metadata.get('branch'),
             'base': session_base(session), 'reverse': session.reversed, 'intent': session.intent(),
+            'done_at': session.done_at,
             'summary': summaries['session'], 'files': files}
 
 
@@ -5053,6 +5073,36 @@ def pull_lines(session, rel_path, lines, layout='side-by-side', drawn=None):
     return count
 
 
+def edit_hunk(session, rel_path, hunk_index, text):
+    """Replace the staged lines of one diff hunk with `text`, recording a backup for `staged undo`.
+
+    The lines take the staged file's own line terminator; empty text leaves the hunk without staged lines."""
+    safe_path(session.staging, rel_path)
+    if rel_path in session.deletions:
+        raise StagedError('{} is a proposed deletion: there is no staged copy to edit.'.format(rel_path))
+    staged_file, source = safe_path(session.staging, rel_path), session.original(rel_path)
+    try:
+        staged_raw = staged_file.read_bytes().decode('utf-8')
+        orig_raw = source.read_bytes().decode('utf-8') if source.is_file() else ''
+    except UnicodeDecodeError:
+        raise StagedError('Editing a hunk needs UTF-8 text: {}'.format(rel_path)) from None
+    hunks = compute_diff_hunks(orig_raw.splitlines(), staged_raw.splitlines())
+    if hunk_index < 0 or hunk_index >= len(hunks):
+        raise StagedError('Hunk index {} out of range (0..{}).'.format(hunk_index, len(hunks) - 1))
+    hunk = hunks[hunk_index]
+    keep = staged_raw.splitlines(keepends=True)
+    newline = '\r\n' if any(line.endswith('\r\n') for line in keep or orig_raw.splitlines(keepends=True)) else '\n'
+    lines = [line + newline for line in text.splitlines()]
+    after = keep[hunk['staged_end']:]
+    if lines and not after and keep and not keep[-1].endswith(('\n', '\r')):
+        lines[-1] = lines[-1][:-len(newline)]  # the file had no final newline; the edit does not add one
+    content = _join_line_pieces(keep[:hunk['staged_start']] + lines + after)
+    if content == staged_raw:
+        return False
+    _write_pulled(session, rel_path, staged_file, content)
+    return True
+
+
 def pull_file(session, rel_path):
     """Replace a staged file with its workspace copy, recording a backup for `staged undo`.
 
@@ -7953,7 +8003,7 @@ def validate_file_range_args(parser, args):
 
 COMMON_DESTS = ('tool', 'session', 'root', 'shell', 'verbose')
 COMMAND_GROUPS = [
-    ('Sessions', ('init', 'use', 'reset-base', 'migrate')),
+    ('Sessions', ('init', 'use', 'done', 'reset-base', 'migrate')),
     ('Proposal files', ('read', 'write', 'create', 'copy', 'rename', 'delete', 'path', 'open')),
     ('Notes for reviewers', ('summarize', 'intent', 'feedback')),
     ('Review', ('diff', 'tui', 'compose', 'serve')),
@@ -8080,6 +8130,12 @@ MANUAL = {
                      'workspace, keeping workspace edits made since. The base is saved with the session, not the '
                      'shell; run it again to move it, or run staged reset-base to remove it.'],
             'see_also': ['reset-base', 'apply']},
+    'done': {'name': 'mark a session as reviewed, or open it again',
+             'more': ['Records that the review is finished. Proposals, summaries and feedback stay; use staged clean '
+                      'to discard them. A done session is no longer selected by default while another session is '
+                      'open. Reopen it with --reopen; staged init on the same ID also does.'],
+             'examples': [('staged done', None), ('staged done -s 4f2a --reopen', None)],
+             'see_also': ['clean', 'use']},
     'reset-base': {'name': 'remove the base pinned with use --base',
                    'more': ['Removes the base pinned with staged use --base. Every file the session touches records '
                             'the current workspace as its baseline again, as in a session created now without a '
@@ -8555,6 +8611,7 @@ def make_parser():
         'migrate': 'Copy proposals between sessions, checking for stale conflicts.',
         'compose': 'Check that reversed sessions split one change cleanly.',
         'reset-base': 'Remove the base pinned with use --base.',
+        'done': 'Mark a session as reviewed, or open it again with --reopen.',
         'install-skill': 'Install /stage and /unstage for an agent harness.',
         'install-completion': 'Install shell completions for bash, zsh, or powershell.',
         'install-launcher': 'Install the standalone Windows command launcher (PATH unchanged).',
@@ -8742,6 +8799,9 @@ def make_parser():
     p.add_argument('--open-cmd', required=True, help='open command template with a {staged} placeholder')
     p = command_parsers['reset-base']
     p.add_argument('--json', action='store_true', help='print the removed base and the number of baselines reset')
+    p = command_parsers['done']
+    p.add_argument('--reopen', action='store_true', help='open a session that was marked done')
+    p.add_argument('--json', action='store_true', help='print the session and when it was marked done as JSON')
     p = command_parsers['compose']
     p.add_argument('ids', nargs='*', metavar='id', help='session IDs or prefixes (default: every reversed session here)')
     group = p.add_mutually_exclusive_group()
@@ -9470,7 +9530,8 @@ class EditorServer:
         self.head = Path(git_dir) / 'HEAD' if git_dir else None
         self.methods = {
             'hello': self.hello, 'sessions': self.sessions, 'session': self.session, 'diff': self.diff,
-            'apply': self.apply, 'pull': self.pull, 'undo': self.undo, 'clean': self.clean,
+            'apply': self.apply, 'pull': self.pull, 'edit': self.edit, 'undo': self.undo, 'clean': self.clean,
+            'done': self.done,
             'comment.add': self.comment_add, 'comment.edit': self.comment_edit,
             'comment.resolve': self.comment_resolve, 'comment.delete': self.comment_delete, 'prompt': self.prompt,
         }
@@ -9550,6 +9611,19 @@ class EditorServer:
         if self.param(params, 'version', str, required=True) != diff_version(session, rel):
             raise StagedError('{} changed since its diff was loaded; nothing was changed. Try again.'.format(rel))
 
+    def chosen_lines(self, params):
+        """The (side, line) pairs of a request about selected lines, or None when it is not about lines."""
+        lines = self.param(params, 'lines', list)
+        if lines is None:
+            return None
+        if params.get('hunk') is not None:
+            raise ServeParamError('Choose hunk or lines, not both.')
+        for item in lines:
+            if (not isinstance(item, list) or len(item) != 2 or item[0] not in VALID_SIDES
+                    or not isinstance(item[1], int) or isinstance(item[1], bool)):
+                raise ServeParamError('Each of lines must be ["staged" or "workspace", line number].')
+        return [tuple(item) for item in lines]
+
     @staticmethod
     def confirm_apply(session, count, yes):
         """Ask once about everything the CLI and the TUI would warn about before an apply."""
@@ -9563,24 +9637,39 @@ class EditorServer:
         ctx, session = self.load(params)
         rel = self.proposed(session, params, required=False)
         hunk = self.param(params, 'hunk', int)
+        lines = self.chosen_lines(params)
+        if rel is None and (hunk is not None or lines is not None):
+            raise ServeParamError('Parameters hunk and lines need a file.')
         self.confirm_apply(session, 1 if rel is not None else len(session.paths()), ctx.args.yes)
         ctx.args.yes = True
-        if hunk is None:
+        if hunk is None and lines is None:
             ctx.args.file = rel
             return apply_changes(ctx, session, rel)
-        if rel is None:
-            raise ServeParamError('Parameter hunk needs a file.')
         self.check_version(session, rel, params)
+        if lines is not None:
+            return {'session': session.id, 'applied': rel, 'lines': apply_lines(session, rel, lines, ctx=ctx)}
         return {'session': session.id, 'applied': rel, 'hunk': hunk, 'changed': apply_hunk(session, rel, hunk, ctx=ctx)}
 
     def pull(self, params):
         _, session = self.load(params)
         rel = self.proposed(session, params)
         hunk = self.param(params, 'hunk', int)
-        if hunk is None:
+        lines = self.chosen_lines(params)
+        if hunk is None and lines is None:
             return {'session': session.id, 'pulled': rel, 'changed': pull_file(session, rel)}
         self.check_version(session, rel, params)
+        if lines is not None:
+            return {'session': session.id, 'pulled': rel, 'lines': pull_lines(session, rel, lines)}
         return {'session': session.id, 'pulled': rel, 'hunk': hunk, 'changed': pull_hunk(session, rel, hunk)}
+
+    def edit(self, params):
+        """Rewrite the staged lines of one hunk."""
+        _, session = self.load(params)
+        rel = self.proposed(session, params)
+        hunk = self.param(params, 'hunk', int, required=True)
+        text = self.param(params, 'text', str, required=True)
+        self.check_version(session, rel, params)
+        return {'session': session.id, 'edited': rel, 'hunk': hunk, 'changed': edit_hunk(session, rel, hunk, text)}
 
     def undo(self, params):
         return undo_apply(*self.load(params))
@@ -9596,6 +9685,12 @@ class EditorServer:
         ctx.args.file, ctx.args.all = rel, everything
         ctx.args.clean_session = session.id if whole else None
         return clean_session(ctx, session)
+
+    def done(self, params):
+        """Mark a session done, or open again with done=false."""
+        _, session = self.load(params)
+        session.set_done(self.param(params, 'done', bool, True))
+        return {'session': session.id, 'done_at': session.done_at}
 
     def comment_add(self, params):
         _, session = self.load(params)
@@ -9876,6 +9971,7 @@ def main(argv=None):
                                   'Use a new session.'.format(session.id))
             session.metadata['reverse'] = True
             save_json(session.directory / 'session.json', session.metadata)
+        session.set_done(False)  # Working in a session again reopens it.
         if args.intent_text is not None:
             update_intent(session, argparse.Namespace(message=args.intent_text, stdin=False, clear=False,
                                                       ref=args.ref, remove_ref=None, json=None, quiet=True))
@@ -9982,6 +10078,14 @@ def main(argv=None):
         session = ctx.find_session(args.clean_session, require_workspace=False)
     else:
         session = ctx.active()
+    if args.command == 'done':
+        changed = session.set_done(not args.reopen)
+        if args.json:
+            print(json.dumps({'session': session.id, 'done_at': session.done_at}))
+        else:
+            state = 'open' if args.reopen else 'done'
+            print('Session {} is {}{}.'.format(session.id, 'now ' if changed else 'already ', state))
+        return
     if args.command == 'reset-base':
         removed = reset_session_base(session)
         if args.json:

@@ -1059,6 +1059,7 @@ Every command accepts these, but a command's help lists only the ones that chang
 | `intent` | `[-m <text>\|--stdin\|--clear]`, `[--ref <ref>]...`, `[--remove-ref <ref>]...`, `[--json]` | Record the original request and related references |
 | `init`               | `[id]`, `[-r]`, `[--json]`, `[--root <p>]`                           | Initialize or reuse a staging session; `-r` makes it reversed     |
 | `use`                | `--session <id>`, `--tool <id>`, `--base <ref>`, `--clear`           | Bind session or tool to current shell, or pin its base            |
+| `done`               | `[-s <id>]`, `[--reopen]`, `[--json]`                                | Mark a session as reviewed, or open it again                      |
 | `reset-base`         | `[-s <id>]`, `[--json]`                                              | Remove the base pinned with `use --base`                          |
 | `diff`               | `-f <f>`, `--all`, `-a`, `-c`, `-ac`, `--between <a> <b>`, `[--left <side>]`, `[--json]` | Review or apply visual diffs in editor; `--left` picks the side shown first; `--json` with the overview, `-a` or `-c` |
 | `compose`            | `[prefix ...]`, `[--base <dir>\|--base-rev <rev>]`, `[--json]`       | Check that reversed sessions split one change cleanly             |
