@@ -4,20 +4,7 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const vscode = require('vscode');
-
-/**
- * Waits for a condition the editor or the server reaches in its own time.
- * @param {string} what
- * @param {() => any} check
- */
-async function until(what, check) {
-  for (const end = Date.now() + 10000; Date.now() < end;) {
-    const value = await check();
-    if (value) return value;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  throw new Error('Timed out waiting for ' + what);
-}
+const { report, until } = require('./harness');
 
 exports.run = async () => {
   const repo = /** @type {vscode.WorkspaceFolder[]} */ (vscode.workspace.workspaceFolders)[0].uri.fsPath;
@@ -260,17 +247,5 @@ exports.run = async () => {
       }
     }],
   ];
-  let failed = 0;
-  /** @param {string} line */
-  const report = (line) => fs.appendFileSync(String(process.env.STAGED_TEST_REPORT), line + '\n');
-  for (const [name, test] of tests) {
-    try {
-      await test();
-      report('ok ' + name);
-    } catch (error) {
-      failed += 1;
-      report(`not ok ${name}\n${error instanceof Error ? error.stack : error}`);
-    }
-  }
-  report(`${failed ? 'failed' : 'passed'} ${tests.length - failed} of ${tests.length}`);
+  await report(tests);
 };

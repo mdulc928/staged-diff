@@ -130,6 +130,8 @@ class Inline {
           lens(reversed ? 'Drop from Session' : 'Keep Mine', 'staged.pullHunk', 'Copy the workspace side of this hunk into the staged file'),
         ] : []),
         ...(reversed || !this.model.place(document.uri)?.file.staged ? [] : [lens('Edit', 'staged.editHunk', 'Edit the proposed lines here')]),
+        // Splitting a change into sessions is what a reversed session is for; elsewhere this is in the menus.
+        ...(reversed ? [lens('Move…', 'staged.moveHunkTo', 'Move this hunk to another session')] : []),
         lens('Comment', 'staged.commentHunk', 'Leave feedback on this hunk for the agent'),
       ];
     });

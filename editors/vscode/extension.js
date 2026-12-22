@@ -6,7 +6,10 @@ const { CONFIRM, RequestError } = require('./lib/client');
 const { Comments } = require('./lib/comments');
 const { Inline, plainEditors } = require('./lib/inline');
 const { hunkBeside, mapLine, selectedLines, sessionName } = require('./lib/lines');
+const { runCli } = require('./lib/cli');
 const { Model } = require('./lib/model');
+const { TEXT, Texts } = require('./lib/texts');
+const { Tools } = require('./lib/tools');
 const { FeedbackTree, FilesTree, SessionsTree } = require('./lib/trees');
 
 /** @typedef {import('./lib/model').ProposedFile} ProposedFile */
@@ -16,18 +19,6 @@ const { FeedbackTree, FilesTree, SessionsTree } = require('./lib/trees');
 const EMPTY = 'staged-empty';
 /** Scheme for the session's intent and summaries. */
 const INFO = 'staged-info';
-
-/** CLI commands without a button, offered with the session filled in and left for the user to run. */
-const CLI_COMMANDS = [
-  ['check', 'Lint, typecheck and verify imports of staged files'],
-  ['fmt', 'Format staged files in place'],
-  ['use --base ', 'Pin the merge baseline to a git revision'],
-  ['reset-base', 'Remove the pinned baseline'],
-  ['apply --inverse --keep --all', 'Copy your git changes into the session'],
-  ['migrate --all --to ', 'Copy these proposals to another session'],
-  ['compose', 'Check that reversed sessions split one change cleanly'],
-  ['tui', 'Review in the terminal'],
-];
 
 /** @param {vscode.ExtensionContext} context */
 function activate(context) {
@@ -42,6 +33,16 @@ function activate(context) {
   };
 
   const model = new Model(context.workspaceState, log, command);
+  /**
+   * @param {string[]} args
+   * @param {string} [input]
+   * @param {AbortSignal} [signal]
+   */
+  const cli = (args, input, signal) => {
+    if (!model.folder) return Promise.reject(new Error('Open a folder first.'));
+    return runCli({ command: command(), cwd: model.folder, args, input, signal });
+  };
+  const texts = new Texts(model, cli);
   const inline = new Inline(model);
   const comments = new Comments(model, () => (inline.enabled ? plainEditors() : []));
   const status = vscode.window.createStatusBarItem('staged.session', vscode.StatusBarAlignment.Left, 50);
@@ -54,6 +55,7 @@ function activate(context) {
   const feedbackView = vscode.window.createTreeView('staged.feedback', { treeDataProvider: new FeedbackTree(model) });
   /** @type {Set<string> | undefined} */
   let seen;
+  let quiet = 0;
 
   /** Redraws everything that depends on open editors. */
   const draw = () => {
@@ -69,11 +71,13 @@ function activate(context) {
     const keys = {
       state: model.state, hasSession: Boolean(session), canUndo: Boolean(session?.undo), openFeedback: open > 0,
       page: model.page, details: model.details, tree: model.tree, sessionDone: Boolean(session?.done_at),
+      reversed: Boolean(session?.reverse), based: Boolean(session?.base),
       resources: Object.fromEntries([...model.places.keys()].map((key) => [key, true])),
     };
     for (const [key, value] of Object.entries(keys)) vscode.commands.executeCommand('setContext', 'staged.' + key, value);
     sessionsView.message = model.state === 'failed' ? model.failure : undefined;
-    filesView.description = session?.done_at ? 'Done' : undefined;
+    filesView.description = [session?.done_at && 'Done', session?.reverse && (session.since ? `Since ${session.since.ref.slice(0, 12)}` : 'Reversed'),
+      session?.base && `Merges against ${session.base.ref}`].filter(Boolean).join(' · ') || undefined;
     // The one place in a native view where text wraps, so the request can be read in full.
     filesView.message = session && (session.intent.text.trim() || session.summary.trim() || undefined);
     feedbackView.badge = open ? { value: open, tooltip: `${open} open` } : undefined;
@@ -92,7 +96,7 @@ function activate(context) {
     if (model.state !== 'ready') return;
     const fresh = seen && model.sessions.filter((row) => !seen?.has(row.session) && row.session !== model.session?.session && row.done_at === null);
     seen = new Set(model.sessions.map((row) => row.session));
-    for (const row of fresh || []) {
+    for (const row of quiet ? [] : fresh || []) {
       vscode.window.showInformationMessage(`New staged session: ${sessionName(row)}`, 'Review').then((answer) => {
         if (answer) model.choose(row.session);
       });
@@ -125,13 +129,37 @@ function activate(context) {
    */
   const saved = async (files) => {
     const uris = new Set(files.flatMap((file) => [model.uri(file, 'workspace'), model.uri(file, 'staged')]).map(String));
-    const dirty = vscode.workspace.textDocuments.filter((document) => document.isDirty && uris.has(document.uri.toString()));
+    return savedDocuments(vscode.workspace.textDocuments.filter((document) => uris.has(document.uri.toString())));
+  };
+
+  /**
+   * Saves those of the documents that have unsaved edits, after asking.
+   * @param {vscode.TextDocument[]} documents
+   * @returns {Promise<boolean>} false when the user cancels
+   */
+  const savedDocuments = async (documents) => {
+    const dirty = documents.filter((document) => document.isDirty);
     if (!dirty.length) return true;
     const names = dirty.map((document) => vscode.workspace.asRelativePath(document.uri)).join(', ');
     if (await vscode.window.showWarningMessage(`Save ${names} first?`, { modal: true }, 'Save') !== 'Save') return false;
     const results = await Promise.all(dirty.map((document) => document.save()));
     await model.refresh();
     return results.every(Boolean);
+  };
+
+  /**
+   * Runs work that makes sessions of its own, which need no announcement.
+   * @template T
+   * @param {() => Promise<T>} work
+   */
+  const quietly = async (work) => {
+    quiet += 1;
+    try {
+      return await work();
+    } finally {
+      await model.refresh();
+      quiet -= 1;
+    }
   };
 
   /**
@@ -210,22 +238,32 @@ function activate(context) {
   };
 
   /**
-   * Applies or pulls only the changed lines selected in the active editor, on either side of a diff.
-   * @param {'apply' | 'pull'} method
+   * The changed lines selected in the active editor, on either side of a diff.
+   * @returns {Promise<{diff: import('./lib/model').FileDiff, lines: [import('./lib/lines').Side, number][]} | undefined>} undefined when the user cancels
    */
-  const moveLines = async (method) => {
+  const selection = async () => {
     const editor = vscode.window.activeTextEditor;
     const place = model.place(editor?.document.uri);
     if (!editor || !place) throw new Error('Select lines in a proposed file.');
     const { start, end } = editor.selection;
-    if (!await saved([place.file])) return;
+    if (!await saved([place.file])) return undefined;
     const diff = await model.diff(model.file(place.file.path) || place.file);
-    if (!diff.partial) throw new Error(`${diff.path} moves as a whole file; use Apply File.`);
+    if (!diff.partial) throw new Error(`${diff.path} moves as a whole file.`);
     // A selection that stops at the start of a line does not include that line.
     const last = end.line > start.line && end.character === 0 ? end.line : end.line + 1;
     const lines = selectedLines(diff.hunks, place.side, start.line + 1, last);
     if (!lines.length) throw new Error('The selection has no changed lines.');
-    const result = await change(method, { file: diff.path, lines, version: diff.version }, 'Apply');
+    return { diff, lines };
+  };
+
+  /**
+   * Applies or pulls only the selected changed lines.
+   * @param {'apply' | 'pull'} method
+   */
+  const moveLines = async (method) => {
+    const chosen = await selection();
+    if (!chosen) return;
+    const result = await change(method, { file: chosen.diff.path, lines: chosen.lines, version: chosen.diff.version }, 'Apply');
     if (result) vscode.window.setStatusBarMessage(`$(check) ${method === 'apply' ? 'Applied' : 'Kept your side of'} ${result.lines} changed line${result.lines === 1 ? '' : 's'}`, 3000);
   };
 
@@ -254,6 +292,11 @@ function activate(context) {
     await vscode.env.clipboard.writeText(text);
     vscode.window.setStatusBarMessage(`$(check) Copied ${which.id || 'open feedback'} for the agent`, 3000);
   };
+
+  const tools = new Tools({
+    model, memory: context.workspaceState, cli, command, change, saved, savedDocuments, quietly, fileOf, sessionOf, selection,
+    hunkOf: (from) => inline.resolve(from),
+  });
 
   /** @type {Record<string, (...args: any[]) => unknown>} */
   const handlers = {
@@ -444,16 +487,7 @@ function activate(context) {
       return change('comment.resolve');
     },
     showSummary: () => vscode.commands.executeCommand('markdown.showPreview', infoUri),
-    runCommand: async () => {
-      const items = CLI_COMMANDS.map(([label, description]) => ({ label, description }));
-      const picked = await vscode.window.showQuickPick(items, { placeHolder: 'Command to put in a terminal' });
-      if (!picked || !model.session) return;
-      const terminal = vscode.window.createTerminal({ name: 'staged', cwd: model.folder });
-      terminal.show();
-      const [name, ...rest] = picked.label.split(' ');
-      // Left unsent: some commands need an argument, and all of them are the user's to start.
-      terminal.sendText([shellQuote(command()), name, name === 'migrate' ? '--from' : '-s', model.session.session, ...rest].join(' '), false);
-    },
+    ...tools.handlers(),
   };
 
   const infoUri = vscode.Uri.from({ scheme: INFO, path: '/Staged session.md' });
@@ -470,8 +504,9 @@ function activate(context) {
     }));
   }
   context.subscriptions.push(
-    log, model, inline, comments, status, infoChanged, sessionsView, filesView, feedbackView,
+    log, model, inline, comments, texts, tools, status, infoChanged, sessionsView, filesView, feedbackView,
     model.onDidChange(update),
+    vscode.workspace.registerFileSystemProvider(TEXT, texts, { isCaseSensitive: true }),
     vscode.languages.registerCodeLensProvider({ scheme: 'file' }, inline),
     vscode.workspace.registerTextDocumentContentProvider(EMPTY, { provideTextDocumentContent: () => '' }),
     vscode.workspace.registerTextDocumentContentProvider(INFO, {
@@ -496,7 +531,7 @@ function activate(context) {
     }),
   );
   const ready = model.refresh();
-  return { model, comments, inline, trees, ready };
+  return { model, comments, inline, trees, tools, ready };
 }
 
 /**
@@ -513,15 +548,6 @@ function sessionInfo(session) {
     summary && `## Summary\n\n${summary}`,
     '## Files\n\n' + files.map((file) => `- \`${file.path}\` ${file.status.toLowerCase()}${file.summary ? ': ' + file.summary : ''}`).join('\n'),
   ].filter(Boolean).join('\n\n');
-}
-
-/**
- * Quotes a command for the terminal when it is not a plain word.
- * @param {string} value
- */
-function shellQuote(value) {
-  if (/^[\w./:\\-]+$/.test(value)) return value;
-  return process.platform === 'win32' ? `& "${value}"` : `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 module.exports = { activate };

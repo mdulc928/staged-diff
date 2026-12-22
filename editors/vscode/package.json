@@ -341,10 +341,115 @@
         "icon": "$(info)"
       },
       {
-        "command": "staged.runCommand",
-        "title": "Run CLI Command…",
+        "command": "staged.checkProposal",
+        "title": "Check Proposal",
         "category": "Staged",
-        "icon": "$(terminal)"
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "staged.formatProposal",
+        "title": "Format Proposal",
+        "category": "Staged"
+      },
+      {
+        "command": "staged.runOnProposal",
+        "title": "Run Command on Proposal…",
+        "category": "Staged"
+      },
+      {
+        "command": "staged.openTui",
+        "title": "Review in Terminal",
+        "category": "Staged"
+      },
+      {
+        "command": "staged.editIntent",
+        "title": "Edit Intent",
+        "category": "Staged",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "staged.editSummary",
+        "title": "Edit Session Summary",
+        "category": "Staged"
+      },
+      {
+        "command": "staged.editFileSummary",
+        "title": "Edit Summary",
+        "category": "Staged"
+      },
+      {
+        "command": "staged.editReferences",
+        "title": "Edit References…",
+        "category": "Staged"
+      },
+      {
+        "command": "staged.newSession",
+        "title": "New Session…",
+        "category": "Staged",
+        "icon": "$(add)"
+      },
+      {
+        "command": "staged.addFile",
+        "title": "Add File to Session",
+        "category": "Staged"
+      },
+      {
+        "command": "staged.proposeDeletion",
+        "title": "Propose Deleting File",
+        "category": "Staged"
+      },
+      {
+        "command": "staged.renameFile",
+        "title": "Rename Staged File…",
+        "category": "Staged"
+      },
+      {
+        "command": "staged.bringChanges",
+        "title": "Bring Git Changes into Session…",
+        "category": "Staged"
+      },
+      {
+        "command": "staged.copyToSession",
+        "title": "Copy to Another Session…",
+        "category": "Staged"
+      },
+      {
+        "command": "staged.setBase",
+        "title": "Set Merge Base…",
+        "category": "Staged"
+      },
+      {
+        "command": "staged.removeBase",
+        "title": "Remove Merge Base",
+        "category": "Staged"
+      },
+      {
+        "command": "staged.reviewChanges",
+        "title": "Review Workspace Changes…",
+        "category": "Staged",
+        "icon": "$(git-compare)"
+      },
+      {
+        "command": "staged.moveFileTo",
+        "title": "Move File to Another Session…",
+        "category": "Staged"
+      },
+      {
+        "command": "staged.moveHunkTo",
+        "title": "Move Hunk to Another Session…",
+        "category": "Staged",
+        "icon": "$(export)"
+      },
+      {
+        "command": "staged.moveLinesTo",
+        "title": "Move Selected Lines to Another Session…",
+        "category": "Staged"
+      },
+      {
+        "command": "staged.checkSplit",
+        "title": "Check the Split",
+        "category": "Staged",
+        "icon": "$(checklist)"
       }
     ],
     "viewsContainers": {
@@ -379,7 +484,7 @@
       {
         "view": "staged.sessions",
         "when": "staged.state == ready",
-        "contents": "No staged session for this workspace. Ask your agent to /stage a change and it appears here."
+        "contents": "No staged session for this workspace. Ask your agent to /stage a change and it appears here.\n[Review Workspace Changes…](command:staged.reviewChanges)\n[New Session…](command:staged.newSession)"
       },
       {
         "view": "staged.sessions",
@@ -487,6 +592,24 @@
         "key": "ctrl+' e",
         "mac": "cmd+' e",
         "when": "editorTextFocus && !isInDiffEditor && resource in staged.resources"
+      },
+      {
+        "command": "staged.moveHunkTo",
+        "key": "ctrl+' m",
+        "mac": "cmd+' m",
+        "when": "editorTextFocus && resource in staged.resources && !editorHasSelection"
+      },
+      {
+        "command": "staged.moveLinesTo",
+        "key": "ctrl+' m",
+        "mac": "cmd+' m",
+        "when": "editorTextFocus && resource in staged.resources && editorHasSelection"
+      },
+      {
+        "command": "staged.checkProposal",
+        "key": "ctrl+' k",
+        "mac": "cmd+' k",
+        "when": "staged.hasSession"
       }
     ],
     "menus": {
@@ -608,10 +731,6 @@
           "when": "staged.hasSession"
         },
         {
-          "command": "staged.runCommand",
-          "when": "staged.hasSession"
-        },
-        {
           "command": "staged.peekFile",
           "when": "resource in staged.resources"
         },
@@ -670,6 +789,82 @@
         {
           "command": "staged.hunk.cancel",
           "when": "false"
+        },
+        {
+          "command": "staged.checkProposal",
+          "when": "staged.hasSession"
+        },
+        {
+          "command": "staged.formatProposal",
+          "when": "staged.hasSession"
+        },
+        {
+          "command": "staged.runOnProposal",
+          "when": "staged.hasSession"
+        },
+        {
+          "command": "staged.openTui",
+          "when": "staged.hasSession"
+        },
+        {
+          "command": "staged.editIntent",
+          "when": "staged.hasSession"
+        },
+        {
+          "command": "staged.editSummary",
+          "when": "staged.hasSession"
+        },
+        {
+          "command": "staged.editReferences",
+          "when": "staged.hasSession"
+        },
+        {
+          "command": "staged.copyToSession",
+          "when": "staged.hasSession"
+        },
+        {
+          "command": "staged.setBase",
+          "when": "staged.hasSession"
+        },
+        {
+          "command": "staged.bringChanges",
+          "when": "staged.hasSession && !staged.reversed"
+        },
+        {
+          "command": "staged.removeBase",
+          "when": "staged.based"
+        },
+        {
+          "command": "staged.checkSplit",
+          "when": "staged.reversed"
+        },
+        {
+          "command": "staged.addFile",
+          "when": "staged.hasSession && resourceScheme == file && !(resource in staged.resources)"
+        },
+        {
+          "command": "staged.proposeDeletion",
+          "when": "staged.hasSession && resourceScheme == file && !(resource in staged.resources)"
+        },
+        {
+          "command": "staged.editFileSummary",
+          "when": "resource in staged.resources"
+        },
+        {
+          "command": "staged.renameFile",
+          "when": "resource in staged.resources"
+        },
+        {
+          "command": "staged.moveFileTo",
+          "when": "resource in staged.resources"
+        },
+        {
+          "command": "staged.moveHunkTo",
+          "when": "resource in staged.resources"
+        },
+        {
+          "command": "staged.moveLinesTo",
+          "when": "resource in staged.resources && editorHasSelection"
         }
       ],
       "view/title": [
@@ -734,11 +929,6 @@
           "group": "1_session@2"
         },
         {
-          "command": "staged.runCommand",
-          "when": "view == staged.files && staged.hasSession",
-          "group": "1_session@3"
-        },
-        {
           "command": "staged.copyAll",
           "when": "view == staged.feedback && staged.openFeedback",
           "group": "navigation@1"
@@ -751,7 +941,77 @@
         {
           "command": "staged.discardSession",
           "when": "view == staged.files",
-          "group": "2_discard@1"
+          "group": "5_discard@1"
+        },
+        {
+          "command": "staged.newSession",
+          "when": "view == staged.sessions && staged.state == ready",
+          "group": "navigation@1"
+        },
+        {
+          "command": "staged.reviewChanges",
+          "when": "view == staged.sessions && staged.state == ready",
+          "group": "navigation@3"
+        },
+        {
+          "command": "staged.checkProposal",
+          "when": "view == staged.files && !staged.reversed",
+          "group": "navigation@5"
+        },
+        {
+          "command": "staged.checkSplit",
+          "when": "view == staged.files && staged.reversed",
+          "group": "navigation@5"
+        },
+        {
+          "command": "staged.editIntent",
+          "when": "view == staged.files",
+          "group": "2_text@0"
+        },
+        {
+          "command": "staged.editReferences",
+          "when": "view == staged.files",
+          "group": "2_text@1"
+        },
+        {
+          "command": "staged.editSummary",
+          "when": "view == staged.files",
+          "group": "2_text@2"
+        },
+        {
+          "command": "staged.formatProposal",
+          "when": "view == staged.files && !staged.reversed",
+          "group": "3_run@1"
+        },
+        {
+          "command": "staged.runOnProposal",
+          "when": "view == staged.files",
+          "group": "3_run@2"
+        },
+        {
+          "command": "staged.openTui",
+          "when": "view == staged.files",
+          "group": "3_run@3"
+        },
+        {
+          "command": "staged.bringChanges",
+          "when": "view == staged.files && !staged.reversed",
+          "group": "4_move@1"
+        },
+        {
+          "command": "staged.copyToSession",
+          "when": "view == staged.files",
+          "group": "4_move@2"
+        },
+        {
+          "command": "staged.setBase",
+          "when": "view == staged.files && !staged.reversed",
+          "group": "4_move@3"
+        },
+        {
+          "command": "staged.removeBase",
+          "when": "view == staged.files && staged.based",
+          "group": "4_move@4"
         }
       ],
       "view/item/context": [
@@ -884,6 +1144,31 @@
           "command": "staged.comment.delete",
           "when": "view == staged.feedback && viewItem =~ /^feedback/",
           "group": "2@1"
+        },
+        {
+          "command": "staged.editIntent",
+          "when": "view == staged.sessions && viewItem =~ /^session/",
+          "group": "1_open@2"
+        },
+        {
+          "command": "staged.renameFile",
+          "when": "view == staged.files && viewItem =~ /^file\\.staged/",
+          "group": "2_change@3"
+        },
+        {
+          "command": "staged.editFileSummary",
+          "when": "view == staged.files && viewItem =~ /^file/",
+          "group": "2_change@4"
+        },
+        {
+          "command": "staged.moveFileTo",
+          "when": "view == staged.files && viewItem =~ /^file/",
+          "group": "2_change@5"
+        },
+        {
+          "command": "staged.copyToSession",
+          "when": "view == staged.files && viewItem =~ /^file/",
+          "group": "2_change@6"
         }
       ],
       "editor/title": [
@@ -958,6 +1243,21 @@
           "command": "staged.openStagedFile",
           "when": "resource in staged.resources",
           "group": "staged@6"
+        },
+        {
+          "command": "staged.moveHunkTo",
+          "when": "resource in staged.resources && !editorHasSelection",
+          "group": "staged@7"
+        },
+        {
+          "command": "staged.moveLinesTo",
+          "when": "resource in staged.resources && editorHasSelection",
+          "group": "staged@7"
+        },
+        {
+          "command": "staged.addFile",
+          "when": "staged.hasSession && resourceScheme == file && !(resource in staged.resources) && !isInDiffEditor",
+          "group": "staged@1"
         }
       ],
       "comments/commentThread/context": [
@@ -992,6 +1292,11 @@
           "command": "staged.openHunkDiff",
           "when": "commentController == staged-hunks",
           "group": "navigation@5"
+        },
+        {
+          "command": "staged.moveHunkTo",
+          "when": "commentController == staged-hunks",
+          "group": "navigation@6"
         }
       ],
       "comments/comment/title": [
@@ -1041,6 +1346,18 @@
           "command": "staged.hunk.cancel",
           "when": "commentController == staged-hunks",
           "group": "inline@2"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "staged.addFile",
+          "when": "staged.hasSession && resourceScheme == file && !explorerResourceIsFolder && !(resource in staged.resources)",
+          "group": "7_staged@0"
+        },
+        {
+          "command": "staged.proposeDeletion",
+          "when": "staged.hasSession && resourceScheme == file && !explorerResourceIsFolder && !(resource in staged.resources)",
+          "group": "7_staged@1"
         }
       ]
     }

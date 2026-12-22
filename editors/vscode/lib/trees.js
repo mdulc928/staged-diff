@@ -117,6 +117,7 @@ class SessionsTree {
     withDetails(item, 'session:' + session, this.notes(element).length > 0, this.model.details);
     item.description = [`${changes} file${changes === 1 ? '' : 's'}`, open && `● ${open}`, reverse && 'reversed'].filter(Boolean).join('  ');
     item.tooltip = [intent.text || summary, `Session ${session}`, branch && `Branch ${branch}`,
+      element.since && `Changes since ${element.since.ref}`,
       done && `Done ${new Date(done * 1000).toLocaleString()}`].filter(Boolean).join('\n\n');
     item.iconPath = done !== null ? new vscode.ThemeIcon('pass-filled', new vscode.ThemeColor('testing.iconPassed'))
       : new vscode.ThemeIcon(current ? 'circle-filled' : 'circle-outline', current ? new vscode.ThemeColor('charts.blue') : undefined);
@@ -196,7 +197,7 @@ class FilesTree {
     item.description = [...shown, !this.model.tree && folder !== '.' && folder].filter(Boolean).join('  ');
     item.tooltip = [`${original === file ? file : `${original} → ${file}`} (${status.toLowerCase()})`, summary].filter(Boolean).join('\n\n');
     item.iconPath = new vscode.ThemeIcon(STATUS[status]?.icon || 'file', new vscode.ThemeColor(STATUS[status]?.color || 'foreground'));
-    item.contextValue = ['file', status !== 'APPLIED' && 'pending', open && 'commented'].filter(Boolean).join('.');
+    item.contextValue = ['file', element.staged && 'staged', status !== 'APPLIED' && 'pending', open && 'commented'].filter(Boolean).join('.');
     item.command = { command: 'staged.openDiff', title: 'Open Diff', arguments: [element] };
     return item;
   }
