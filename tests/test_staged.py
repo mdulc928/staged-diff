@@ -5696,6 +5696,99 @@ class ServeTests(unittest.TestCase):
         client.call('edit', hunk=0, text='2\n3', version=client.call('diff', **target)['version'], **target)
         self.assertEqual(path.read_bytes(), b'one\r\n2\r\n3')
 
+    def test_since_stages_the_code_before_a_change(self):
+        (self.repo / 'gone.txt').write_bytes(b'old\n')
+        (self.repo / 'before.txt').write_bytes(b'a\nb\nc\nd\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'base')
+        self.assertIn('--reverse', self.run_cli('init', 'whole', '--since', 'HEAD', ok=False).stderr)
+        self.assertIn('No workspace changes', self.run_cli('init', 'whole', '-r', '--since', 'HEAD', ok=False).stderr)
+        self.assertIn('Unknown', self.run_cli('init', 'whole', '-r', '--since', 'nope', ok=False).stderr)
+        self.assertFalse((self.root / 'whole').exists())
+        original = (self.repo / 'existing.txt').read_bytes()
+        (self.repo / 'existing.txt').write_bytes(b'changed\n')
+        (self.repo / 'gone.txt').unlink()
+        (self.repo / 'added.txt').write_bytes(b'new\n')
+        self.git('mv', 'before.txt', 'after.txt')
+        result = json.loads(self.run_cli('init', 'whole', '-r', '--since', 'HEAD', '--json').stdout)
+        self.assertEqual(result['since'], {'ref': 'HEAD', 'commit': self.git('rev-parse', 'HEAD').stdout.strip()})
+        overview = json.loads(self.run_cli('--json').stdout)
+        self.assertEqual({f['path']: f['status'] for f in overview['files']},
+                         {'existing.txt': 'MODIFIED', 'gone.txt': 'DELETED', 'added.txt': 'NEW FILE', 'before.txt': 'RENAMED'})
+        self.assertEqual(Path(result['staging'], 'existing.txt').read_bytes(), original)
+        self.assertTrue(json.loads(self.run_cli('compose', 'whole', '--base-rev', 'HEAD', '--json').stdout)['ok'])
+        self.assertIn('needs a new session', self.run_cli('init', 'whole', '-r', '--since', 'HEAD', ok=False).stderr)
+
+    def test_moves_split_a_change_between_reversed_sessions(self):
+        (self.repo / 'existing.txt').write_bytes(b'one\ntwo\nthree\nfour\nfive\n')
+        self.git('commit', '-qam', 'lines')
+        (self.repo / 'existing.txt').write_bytes(b'ONE\ntwo\nTHREE\nfour\nFIVE\n')
+        (self.repo / 'added.txt').write_bytes(b'new\n')
+        self.run_cli('init', 'whole', '-r', '--since', 'HEAD', '--intent', 'all', '--ref', 'PR-1')
+        client = ServeClient(self)
+        target = {'session': 'whole', 'file': 'existing.txt'}
+        def move(**params):
+            return client.call('move', version=client.call('diff', **target)['version'], **dict(target, **params))
+        def staged_text(key):
+            return (self.root / key / 'staging/existing.txt').read_bytes()
+        made = move(hunk=0, intent='first part')
+        self.assertFalse(made['left'])
+        other = made['to']
+        self.assertEqual(staged_text(other), b'one\ntwo\nTHREE\nfour\nFIVE\n')
+        self.assertEqual(staged_text('whole'), b'ONE\ntwo\nthree\nfour\nfive\n')
+        loaded = client.call('session', session=other)
+        self.assertEqual((loaded['reverse'], loaded['intent']['text'], loaded['intent']['refs'], loaded['since']['ref']),
+                         (True, 'first part', ['PR-1'], 'HEAD'))
+        # A second hunk joins the first; the last one takes the file, its summary and its comments along.
+        move(lines=[['staged', 3], ['workspace', 3]], to=other)
+        self.assertEqual(staged_text(other), b'one\ntwo\nthree\nfour\nFIVE\n')
+        self.run_cli('summarize', '-s', 'whole', '-f', 'existing.txt', '-m', 'the rest')
+        client.call('comment.add', start_line=5, side='workspace', comment='why?', **target)
+        self.assertTrue(move(hunk=0, to=other)['left'])
+        self.assertEqual(staged_text(other), b'one\ntwo\nthree\nfour\nfive\n')
+        loaded = client.call('session', session=other)
+        self.assertEqual((loaded['files'][0]['summary'], loaded['comments'][0]['comment']), ('the rest', 'why?'))
+        left = client.call('session', session='whole')
+        self.assertEqual(([f['path'] for f in left['files']], left['comments']), (['added.txt'], []))
+        self.assertTrue(json.loads(self.run_cli('compose', '--base-rev', 'HEAD', '--json').stdout)['ok'])
+        client.call('move', session='whole', file='added.txt', to=other)
+        self.assertEqual(client.call('session', session='whole')['files'], [])
+        self.assertEqual({f['path']: f['status'] for f in client.call('session', session=other)['files']},
+                         {'existing.txt': 'MODIFIED', 'added.txt': 'NEW FILE'})
+
+    def test_moves_refuse_what_they_cannot_combine(self):
+        self.two_hunks()
+        other = self.propose('session-b', text='uno\ntwo\nthree\nfour\nfive\n')
+        self.run_cli('init', 'rev', '-r')
+        client = ServeClient(self)
+        target = {'session': 'session-a', 'file': 'existing.txt'}
+        version = client.call('diff', **target)['version']
+        def refused(**params):
+            return client.request('move', version=version, **dict(target, **params))['error']
+        self.assertIn('nothing was moved', refused(hunk=0, to='session-b')['message'])
+        self.assertIn('both reversed', refused(hunk=0, to='rev')['message'])
+        self.assertIn('two different', refused(hunk=0, to='session-a')['message'])
+        self.assertIn('out of range', refused(hunk=9, to='session-b')['message'])
+        self.assertIn('changed since', client.request('move', version='old', hunk=0, to='session-b', **target)['error']['message'])
+        self.assertEqual(refused(hunk=0)['code'], -32602)
+        self.assertIn('No changed lines', refused(lines=[['staged', 2]], intent='x')['message'])
+        self.assertEqual(len(client.call('sessions')['sessions']), 3)  # the failed move made no session
+        self.assertEqual(other.read_bytes(), b'uno\ntwo\nthree\nfour\nfive\n')
+        client.call('move', hunk=1, to='session-b', version=version, **target)
+        self.assertEqual(other.read_bytes(), b'uno\ntwo\nthree\nfour\nFIVE\nsix\n')
+        self.assertEqual((self.repo / 'existing.txt').read_bytes(), b'one\ntwo\nthree\nfour\nfive\n')
+
+    def test_a_moved_file_keeps_its_merge_baseline(self):
+        (self.repo / 'existing.txt').write_bytes(b'one\ntwo\nthree\nfour\nfive\n')
+        staging = self.init()
+        self.run_cli('copy', '--workspace', '-f', 'existing.txt')  # records the baseline
+        (staging / 'existing.txt').write_bytes(b'ONE\ntwo\nthree\nfour\nFIVE\nsix\n')
+        (self.repo / 'existing.txt').write_bytes(b'one\ntwo\nTHREE by me\nfour\nfive\n')
+        client = ServeClient(self)
+        made = client.call('move', session='session-a', file='existing.txt', intent='moved')
+        client.call('apply', session=made['to'], file='existing.txt', yes=True)
+        self.assertEqual((self.repo / 'existing.txt').read_bytes(), b'ONE\ntwo\nTHREE by me\nfour\nFIVE\nsix\n')
+
     def test_whole_file_changes_have_no_partial_hunks(self):
         self.propose(rel='moved.txt')
         self.manifest({'moved.txt': 'existing.txt'})

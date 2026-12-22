@@ -125,6 +125,7 @@ Additional discovery roots are configured via `session_roots`. Discovery is expl
 
 - `staged init <id> -r` saves `reverse: true` in `session.json`. A reversed session stages the code from before a change that is already in the workspace; the change under review runs from staging to the workspace.
 - Storage, statuses used for apply, manifests and apply itself are unchanged. What is shown is reversed: the overview, `--sessions`, `--summary` and the TUI show `NEW FILE` for a staged deletion and `DELETED` for a staged file absent from the workspace; line counts swap added and removed; `diff` passes the staged copy as the left (old) file. Overview, `--sessions` and `init --json` report `reverse`.
+- `staged init -r --since <ref>` stages the code at git revision `<ref>` for every path that differs from it in the workspace, untracked files included: old contents for edits and removals, a staged deletion for files the change added, and a rename from the old path for renames. It needs a workspace that is a git repository root and a session without proposals; an unknown revision or an empty change creates no session. `session.json` records `since: {ref, commit}`, which the overview and `--sessions` JSON report. Paths that are not regular files are listed as skipped.
 - `staged apply` (and `diff -a`) in a reversed session asks for confirmation, honouring `--yes`, because it undoes the change in the workspace. TUI apply prompts and hints say `undo`.
 - `diff --left staged|workspace` and `tui --left staged|workspace` choose the side shown on the left; the default is the old side (the workspace, or the staged copy when reversed). In the TUI `s` swaps the columns. Placement never changes which side is drawn as removed (red, `-`): that is the workspace, or the staged copy when reversed. The unified view lists a hunk's old lines first, and line apply and pull keep that order. Comments default to the workspace side in a reversed session.
 
@@ -167,7 +168,7 @@ Global selection options (`-s`, `-t`, `--root`, `-v`, `-h`) are accepted before 
 | `intent [-m <text>\|--stdin\|--clear] [--ref <ref>]... [--remove-ref <ref>]...` | Write Intent | Record the original request and related PR/MR/issue references |
 | `staged --intent [--json]` | Read Intent | Print the original request, references, recorded time and origin branch |
 | `diff -v`, `diff --verbose` | Verbose Review | Show session and file summaries in the overview or before selected diffs |
-| `init [id] [-r]`         | Initialize               | Create or reuse session; bind to active shell; `-r`/`--reverse` marks it reversed (refused for a session with proposals) |
+| `init [id] [-r [--since <ref>]]` | Initialize       | Create or reuse session; bind to active shell; `-r`/`--reverse` marks it reversed (refused for a session with proposals); `--since` fills it with what changed since a git revision |
 | `compose [prefix ...]`   | Compose                  | Undo every reversed session's change at once; report `OVERLAP`, `TWICE`, and with `--base <dir>`/`--base-rev <rev>` also `MISMATCH` and `MISSING`; exit 1 on any |
 | `serve`                  | Editor Server            | Speak JSON-RPC 2.0 over stdio until standard input closes (see Editor Server) |
 | `diff -f <f>`            | File Diff                | Open visual diff in configured editor                                       |
@@ -367,6 +368,7 @@ If a query matches multiple files at any step, resolution halts and outputs all 
 | `apply` | `file`, `hunk` or `lines`, `version`, `yes` | Apply everything, one file, one hunk, or chosen lines |
 | `pull` | `file`, `hunk` or `lines`, `version` | Copy the workspace side of a file, hunk or chosen lines into staging |
 | `edit` | `file`, `hunk`, `version`, `text` | Replace the staged lines of a hunk; `undo` reverts it |
+| `move` | `file`, `hunk` or `lines`, `version`; `to` or `intent` | Move a file, hunk or chosen lines to session `to`, or to a new session with `intent`. Result: `to`, and `left`, whether the file left this session |
 | `undo` | `yes` | Undo the last apply or pull |
 | `done` | `done` (default true) | Mark the session done or open again |
 | `clean` | one of `file`, `all`, `whole`; `yes` | Discard proposals or the whole session |
@@ -379,6 +381,7 @@ If a query matches multiple files at any step, resolution halts and outputs all 
 - **Errors** use code 1 for a refusal, 2 for a question to put to the user and repeat with `yes`, and the JSON-RPC codes otherwise. Branch protection and merge conflicts are refusals; there is no `force`.
 - **Lines** are `[side, line]` pairs, spliced as the TUI's side-by-side selection is (see TUI Line Apply and Pull). Lines outside every hunk are ignored; the result's `lines` counts the ones that moved.
 - **Hunks and lines** need the `version` from the `diff` they were read from. If either side has changed since, the request is refused and changes nothing. `partial` is false for binary files, renames and deletions, which apply only as whole files.
+- **Moves** need two sessions that are both reversed or both not. The target keeps its own changes to the file; when they touch the same lines, or either session renames, adds or removes the file, the move is refused and changes nothing. A whole file takes its summary, comments and merge baseline along. A new session copies `reverse`, `since`, `base` and the intent's references. A move has no `undo`: move the change back.
 - **Comments** carry `current_start` and `current_end`, where their quoted lines are now, and `outdated` when those lines are gone. `feedback.json` keeps the lines they were written on.
 - **Changes**: the server sends a `changed` notification, with `what` (`sessions`, `session`) and `session`, within about a second of a change on disk to what it last reported. The client then asks again.
 

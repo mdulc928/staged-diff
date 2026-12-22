@@ -1051,7 +1051,8 @@ def session_rows(sessions):
                      'workspace_exists': session.workspace.is_dir(), 'staging': str(session.staging),
                      'changes': count, 'branch': session.metadata.get('branch'),
                      'reverse': session.reversed, 'summary': session.summaries()['session'],
-                     'intent': session.intent(), 'done_at': session.done_at})
+                     'intent': session.intent(), 'done_at': session.done_at,
+                     'since': session.metadata.get('since')})
     return rows
 
 
@@ -1097,7 +1098,7 @@ def overview_data(ctx, session):
     return {'session': session.id, 'workspace': str(session.workspace), 'staging': str(session.staging),
             'tool': ctx.tool().id, 'branch': branch, 'origin_branch': session.metadata.get('branch'),
             'base': session_base(session), 'reverse': session.reversed, 'intent': session.intent(),
-            'done_at': session.done_at,
+            'done_at': session.done_at, 'since': session.metadata.get('since'),
             'summary': summaries['session'], 'files': files}
 
 
@@ -1902,7 +1903,7 @@ def collect_git_changes(workspace, base):
     if not base or base.startswith('-'):
         raise StagedError('Invalid base revision: {!r}'.format(base))
     if get_git_root(workspace) != workspace:
-        raise StagedError('apply --inverse needs a session whose workspace is a git repository root: '
+        raise StagedError('Reading changes from git needs a workspace that is a git repository root: '
                           + str(workspace))
     commit = git_output(workspace, 'rev-parse', '--verify', '--quiet', base + '^{commit}')
     if not commit:
@@ -2189,6 +2190,28 @@ def inverse_apply(ctx, session, target):
             print(status_row(change['status'], change['rel'], NESTED))
         print('Bring them back with staged apply --all; staged undo restores the workspace instead.')
     return result
+
+
+def stage_before(session, changes, since, commit):
+    """Fill an empty reversed session with the code from before `changes` (see collect_git_changes), so it
+    shows everything that changed since the revision. The workspace is only read."""
+    deletions = []
+    for change in changes:
+        rel, old = change['rel'], change['old']
+        if change['base_bytes'] is None:
+            deletions.append(rel)  # the change added this file
+            continue
+        write_bytes_atomic(safe_path(session.staging, old), change['base_bytes'], mode=change['base_mode'])
+        if old != rel:
+            session.manifest[old] = rel  # the change renamed old to rel
+    session.deletions = sorted(deletions)
+    if deletions:
+        session.manifest['_deletions'] = session.deletions
+    session.save_manifest()
+    session.metadata['since'] = {'ref': since, 'commit': commit}
+    save_json(session.directory / 'session.json', session.metadata)
+    session.refresh_index()
+
 
 # ===========================================================================
 # Compose: fold reversed sessions together and compare them with the code before the change
@@ -5116,6 +5139,94 @@ def pull_file(session, rel_path):
     finish_backup(session, backup_id, bdir, entries, target='staging')
     session.refresh_index()
     return True
+
+
+def _edits_in_place(session, rel):
+    """Whether `rel` is staged as an edit of the workspace file at the same path."""
+    return (rel not in session.deletions and session.manifest.get(rel, rel) == rel
+            and safe_path(session.staging, rel).is_file() and safe_path(session.workspace, rel).is_file())
+
+
+def _move_whole_file(source, dest, rel):
+    """Copy one proposal of any kind, with the baselines applies merge against, to a session without that file."""
+    origin = source.manifest.get(rel, rel)
+    meta = load_base_metadata(source)['files']
+    for path in dict.fromkeys((rel, origin)):
+        if path in meta:
+            saved = safe_path(base_files_root(source), path)
+            existed = meta[path].get('existed') and saved.is_file()
+            record_base_snapshot_bytes(dest, path, saved.read_bytes() if existed else None, meta[path].get('mode'))
+    if rel in source.deletions:
+        dest.deletions = sorted(dest.deletions + [rel])
+        dest.manifest['_deletions'] = dest.deletions
+    else:
+        copy_atomic(safe_path(source.staging, rel), safe_path(dest.staging, rel))
+        if origin != rel:
+            dest.manifest[rel] = origin
+    dest.save_manifest()
+
+
+def move_change(source, dest, rel, lines=None):
+    """Move one file's change, or only its chosen changed lines (see splice_chosen_lines), to another session.
+
+    Both sessions stage the same workspace, so the change keeps its meaning: the target gains it beside its own
+    changes to the file, and the source loses it. The target is written first, so an interruption can leave the
+    change in both sessions but never in neither. Returns True when `rel` leaves the source session."""
+    if source.directory == dest.directory:
+        raise StagedError('Moving a change needs two different sessions.')
+    if source.workspace != dest.workspace or source.reversed != dest.reversed:
+        raise StagedError('Changes move only between sessions of one workspace that are both reversed or both not.')
+    taken = set(dest.paths(fresh=True))
+    taken.update(old for path, old in dest.manifest.items() if path != '_deletions')
+    clash = 'Session {} already changes {} in a way this change cannot be combined with; nothing was moved.'.format(
+        dest.id, rel)
+    in_place = _edits_in_place(source, rel)
+    whole = lines is None
+    if not whole and not in_place:
+        raise StagedError('{} moves as a whole file.'.format(rel))
+    if whole and not {rel, source.manifest.get(rel, rel)} & taken:
+        _move_whole_file(source, dest, rel)
+    else:
+        if not in_place or rel in taken and not _edits_in_place(dest, rel):
+            raise StagedError(clash)
+        current = safe_path(source.workspace, rel).read_bytes()
+        staged_file = safe_path(source.staging, rel)
+        part = staged_file.read_bytes()
+        if not whole:
+            _, orig_raw, staged_raw = _pull_texts(source, rel, noun='Moving part of a file')
+            text, count = splice_chosen_lines(orig_raw, staged_raw, lines)
+            if not count:
+                raise StagedError('No changed lines were chosen in {}.'.format(rel))
+            rest = splice_chosen_lines(orig_raw, staged_raw, lines, into='staging')[0].encode('utf-8')
+            part = text.encode('utf-8')
+        target = safe_path(dest.staging, rel)
+        befores = {source.id: part}
+        if rel in taken:
+            befores[dest.id] = target.read_bytes()
+        combined, problems = compose_file(current, befores)
+        if problems:
+            raise StagedError(clash)
+        write_bytes_atomic(target, combined, mode=file_mode(target if rel in taken else staged_file))
+        if not whole:
+            write_bytes_atomic(staged_file, rest, mode=file_mode(staged_file))
+            whole = rest == current
+    dest.refresh_index()
+    source.refresh_index()
+    if whole:
+        summaries, target_summaries = source.summaries(), dest.summaries()
+        if summaries['files'].get(rel) and not target_summaries['files'].get(rel):
+            target_summaries['files'][rel] = summaries['files'][rel]
+            dest.save_summaries(target_summaries)
+        # Comments follow a file that leaves; a part that moves leaves them with the rest of the file.
+        feedback, target_feedback = load_feedback(source), load_feedback(dest)
+        moving = [item for item in feedback['comments'] if item['file'] == rel]
+        if moving:
+            for item in moving:
+                target_feedback['comments'].append(dict(item, id=_next_comment_id(target_feedback['comments'])))
+            save_feedback(dest, target_feedback)
+            feedback['comments'] = [item for item in feedback['comments'] if item['file'] != rel]
+            save_feedback(source, feedback)
+    return whole
 
 
 def branch_drift_note(session):
@@ -8072,9 +8183,12 @@ MANUAL = {
                       '--reverse makes a session for reviewing a change that is already in the workspace: staged files '
                       'hold the code from before it, and diff, tui, the overview and line counts show the change from '
                       'staging to the workspace. Applying a reversed session undoes its change in the workspace, so '
-                      'apply asks first.'],
+                      'apply asks first.',
+                      '--since fills a new reversed session with everything that changed since a git revision, '
+                      'committed or not, so the whole change can be reviewed at once.'],
              'examples': [('staged init "$CONVERSATION_ID" --json --intent "Fix empty input." --ref PR-42', None),
-                          ('staged init pr42-1-schema --reverse --intent "Add the orders.status column."', None)],
+                          ('staged init pr42-1-schema --reverse --intent "Add the orders.status column."', None),
+                          ('staged init --reverse --since main', 'review everything that changed since main')],
              'see_also': ['use', 'intent']},
     'diff': {'name': 'review proposed files in your editor, or apply or clean them',
              'more': ['Without -f or --all, diff prints the overview. -a applies the selection, -c discards it, '
@@ -8694,6 +8808,8 @@ def make_parser():
     p.add_argument('--json', action='store_true', help='print machine-readable session paths')
     p.add_argument('-r', '--reverse', action='store_true',
                    help='stage the code from before a change already in the workspace, so reviews show that change')
+    p.add_argument('--since', metavar='REF',
+                   help='with --reverse, stage everything that changed since a git revision, untracked files included')
     p = command_parsers['diff']
     p.add_argument('-a', '--apply', action='store_true', help='apply proposed changes before any requested clean')
     p.add_argument('-c', '--clean', action='store_true', help='clean proposed changes; with --apply, clean only after apply succeeds')
@@ -9531,7 +9647,7 @@ class EditorServer:
         self.methods = {
             'hello': self.hello, 'sessions': self.sessions, 'session': self.session, 'diff': self.diff,
             'apply': self.apply, 'pull': self.pull, 'edit': self.edit, 'undo': self.undo, 'clean': self.clean,
-            'done': self.done,
+            'done': self.done, 'move': self.move,
             'comment.add': self.comment_add, 'comment.edit': self.comment_edit,
             'comment.resolve': self.comment_resolve, 'comment.delete': self.comment_delete, 'prompt': self.prompt,
         }
@@ -9670,6 +9786,45 @@ class EditorServer:
         text = self.param(params, 'text', str, required=True)
         self.check_version(session, rel, params)
         return {'session': session.id, 'edited': rel, 'hunk': hunk, 'changed': edit_hunk(session, rel, hunk, text)}
+
+    def move(self, params):
+        """Move a file, a hunk or chosen lines to session `to`, or to a new session with `intent`."""
+        ctx, session = self.load(params)
+        rel = self.proposed(session, params)
+        hunk = self.param(params, 'hunk', int)
+        lines = self.chosen_lines(params)
+        to = self.param(params, 'to', str)
+        intent = self.param(params, 'intent', str)
+        if (to is None) == (intent is None):
+            raise ServeParamError('Choose exactly one of to or intent.')
+        if hunk is not None or lines is not None:
+            self.check_version(session, rel, params)
+        if hunk is not None:
+            hunks = serve_diff(session, rel)['hunks']
+            if not 0 <= hunk < len(hunks):
+                raise StagedError('Hunk index {} out of range (0..{}).'.format(hunk, len(hunks) - 1))
+            chosen = hunks[hunk]
+            lines = [(side, chosen[side + '_start'] + n) for side in VALID_SIDES for n in range(len(chosen[side + '_lines']))]
+        if to is not None:
+            dest = ctx.find_session(to)
+        else:
+            if (hunk is not None or lines is not None) and not _edits_in_place(session, rel):
+                raise StagedError('{} moves as a whole file.'.format(rel))
+            dest = init_session(ctx, str(uuid.uuid4()))
+            dest.metadata.update({key: session.metadata[key] for key in ('reverse', 'since', 'base') if key in session.metadata})
+            save_json(dest.directory / 'session.json', dest.metadata)
+            dest.save_intent({'text': intent.strip(), 'refs': session.intent()['refs'], 'recorded_at': time.time()})
+        try:
+            left = move_change(session, dest, rel, lines)
+        except StagedError:
+            if to is None:
+                rmtree_ignoring_races(dest.directory)  # made for this move, and still empty
+            raise
+        dest.set_done(False)
+        if left:
+            ctx.args.file, ctx.args.yes = rel, True
+            clean_session(ctx, session)
+        return {'session': session.id, 'moved': rel, 'to': dest.id, 'left': left}
 
     def undo(self, params):
         return undo_apply(*self.load(params))
@@ -9869,6 +10024,8 @@ def main(argv=None):
             parser.error(flag + ' cannot be combined with a command or another listing')
     if args.command == 'init' and args.ref and args.intent_text is None:
         commands['init'].error('--ref requires --intent')
+    if args.command == 'init' and args.since is not None and not args.reverse:
+        commands['init'].error('--since requires --reverse')
     if args.command == 'diff' and (args.apply or args.clean or args.between or args.compare_session):
         if args.file is None and not args.all:
             commands['diff'].error('choose --file <file> or --all')
@@ -9964,7 +10121,14 @@ def main(argv=None):
     if args.shell == 'powershell' and args.command != 'path' and not getattr(args, 'json', False):
         offer_launcher_install()
     if args.command == 'init':
+        if args.since is not None:
+            # Read git first, so a bad revision or an empty change leaves no session behind.
+            changes, skipped, commit = collect_git_changes(ctx.workspace, args.since)
+            if not changes:
+                raise StagedError('No workspace changes since {}.'.format(args.since))
         session = init_session(ctx, args.id or args.session or str(uuid.uuid4()))
+        if args.since is not None and session.paths(fresh=True):
+            raise StagedError('Session {} already has proposals; --since needs a new session.'.format(session.id))
         if args.reverse and not session.reversed:
             if session.paths(fresh=True):
                 raise StagedError('Session {} already has proposals; --reverse would invert them. '
@@ -9972,6 +10136,10 @@ def main(argv=None):
             session.metadata['reverse'] = True
             save_json(session.directory / 'session.json', session.metadata)
         session.set_done(False)  # Working in a session again reopens it.
+        if args.since is not None:
+            stage_before(session, changes, args.since, commit)
+            for item in skipped:
+                print('Skipped {}: {}'.format(item['path'], item['reason']), file=sys.stderr)
         if args.intent_text is not None:
             update_intent(session, argparse.Namespace(message=args.intent_text, stdin=False, clear=False,
                                                       ref=args.ref, remove_ref=None, json=None, quiet=True))
@@ -9981,6 +10149,8 @@ def main(argv=None):
         result = {'session': session.id, 'workspace': str(session.workspace), 'staging': str(session.staging),
                   'branch': session.metadata.get('branch'), 'directory': str(session.directory),
                   'reverse': session.reversed, 'intent': session.intent()}
+        if args.since is not None:
+            result.update(since=session.metadata['since'], files=session.paths(), skipped=skipped)
         if args.json:
             print(json.dumps(result))
         else:

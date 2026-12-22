@@ -535,6 +535,16 @@ staged tui                            # or: staged diff -v --all --tool cli
 
 In the TUI the staged copy, which is the side before the intent, is on the left. `s` swaps the columns, and `--left staged|workspace` on `tui` and `diff` chooses at start. Comments go on the workspace side by default, so their line numbers match the checked-out change. `o` pulls a reviewed hunk into the session, which clears it from the diff. Applying a reversed session undoes its intent in your workspace, so `staged apply` asks first and `a` in the TUI is labelled `undo`.
 
+#### Without an agent
+
+`staged init -r --since <revision>` puts everything that changed since a git revision into one reversed session, uncommitted and untracked files included:
+
+```bash
+staged init -r --since origin/main --intent 'Review PR 42'
+```
+
+Review it whole, or split it by hand in the [VS Code extension](editors/vscode/README.md): **Review Workspace Changes…** creates the session, **Move to Another Session…** sorts files, hunks or selected lines into one session per intent, and **Check the Split** runs `staged compose`.
+
 #### Checking the split (`staged compose`)
 
 `staged compose [prefix ...]` undoes every reversed session's intent at once and reports:
@@ -647,7 +657,7 @@ To take less than a hunk, select lines with `v` and press `a` (or `o` to pull). 
 
 ## Reviewing in VS Code
 
-The extension in [`editors/vscode`](editors/vscode/README.md) reviews sessions inside the editor: hunks marked in workspace files, a peek or a full diff for each, inline comments, a session switcher, and apply, pull, undo and discard. It runs `staged serve` for the open folder and reloads when the session changes on disk. Comments are the same `feedback.json` that `staged tui` and `staged feedback` use.
+The extension in [`editors/vscode`](editors/vscode/README.md) reviews sessions inside the editor: hunks marked in workspace files, a peek or a full diff for each, inline comments, a session switcher, checks in the Problems panel, apply, pull, undo and discard, and splitting a change you already have. It runs `staged serve` for the open folder and reloads when the session changes on disk. Comments are the same `feedback.json` that `staged tui` and `staged feedback` use.
 
 ---
 
@@ -1057,7 +1067,7 @@ Every command accepts these, but a command's help lists only the ones that chang
 | `delete` | `-f <path>`, `[--workspace\|--meta]`, `[--json]` | Discard a staged proposal, propose a workspace deletion, or delete metadata |
 | `summarize` | `[-f <path>]`, `(-m <message>\|--stdin\|--clear)`, `[--session-message <message>]`, `[--json]` | Write session and file summaries |
 | `intent` | `[-m <text>\|--stdin\|--clear]`, `[--ref <ref>]...`, `[--remove-ref <ref>]...`, `[--json]` | Record the original request and related references |
-| `init`               | `[id]`, `[-r]`, `[--json]`, `[--root <p>]`                           | Initialize or reuse a staging session; `-r` makes it reversed     |
+| `init`               | `[id]`, `[-r]`, `[--since <ref>]`, `[--json]`, `[--root <p>]`        | Initialize or reuse a staging session; `-r` makes it reversed, and `--since` fills it with what changed since a git revision |
 | `use`                | `--session <id>`, `--tool <id>`, `--base <ref>`, `--clear`           | Bind session or tool to current shell, or pin its base            |
 | `done`               | `[-s <id>]`, `[--reopen]`, `[--json]`                                | Mark a session as reviewed, or open it again                      |
 | `reset-base`         | `[-s <id>]`, `[--json]`                                              | Remove the base pinned with `use --base`                          |
