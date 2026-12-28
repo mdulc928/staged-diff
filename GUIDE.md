@@ -693,6 +693,8 @@ staged feedback --delete fb-1             # Remove comment fb-1
 staged feedback --clear                   # Delete all comments
 ```
 
+With `--side workspace`, `-f` can also name a workspace file the session does not change, by its exact path. The prompt tells the agent that file is not staged yet.
+
 `feedback` uses action flags rather than subcommands: `--add`, `--edit`, `--resolve`, `--resolve-all`, `--delete` and `--clear` are exclusive, and with none of them it lists comments (`--prompt` and `--copy` format them for an agent). Line numbers are one-based like `read` and `write`, so 0 and negative values are rejected. Comment IDs complete after `--resolve` (open comments), `--edit` and `--delete` (all comments).
 
 ---

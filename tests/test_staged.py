@@ -5877,6 +5877,35 @@ class ServeTests(unittest.TestCase):
         self.assertEqual([(c['id'], c['status']) for c in client.call('session', session='session-a')['comments']],
                          [('fb-1', 'open')])
 
+    def test_comments_on_files_outside_the_session(self):
+        self.two_hunks()
+        (self.repo / 'sub').mkdir()
+        other = self.repo / 'sub/other.txt'
+        other.write_bytes(b'one\ntwo\n')
+        (self.base / 'outside.txt').write_bytes(b'private\n')
+        client = ServeClient(self)
+        ask = lambda method, **params: getattr(client, method)(
+            'comment.add', session='session-a', start_line=2, comment='Here too.', **params)
+        added = ask('call', file='sub/other.txt', side='workspace')
+        self.assertEqual((added['file'], added['side'], added['selected_text']), ('sub/other.txt', 'workspace', 'two'))
+        for params in (dict(file='sub/other.txt', side='staged'), dict(file='sub/other.txt'),
+                       dict(file='sub/missing.txt', side='workspace'), dict(file='../outside.txt', side='workspace'),
+                       dict(file='.git/config', side='workspace'), dict(file='sub', side='workspace')):
+            self.assertIn('Not a proposed file', ask('request', **params)['error']['message'])
+        other.write_bytes(b'zero\none\ntwo\n')
+        loaded = client.call('session', session='session-a')
+        self.assertEqual([(c['file'], c['current_start']) for c in loaded['comments']], [('sub/other.txt', 3)])
+        self.assertEqual([f['path'] for f in loaded['files']], ['existing.txt'])   # a comment stages nothing
+        note = 'Not staged in this session yet'
+        self.assertIn(note, client.call('prompt', session='session-a')['text'])
+        # The command takes such a file by its exact path; once staged, the prompt stops saying it is not.
+        self.run_cli('feedback', '--add', '-f', 'sub/other.txt', '--side', 'workspace', '--start-line', '1', '-m', 'CLI.')
+        self.run_cli('feedback', '--add', '-f', 'sub/other.txt', '--start-line', '1', '-m', 'x', ok=False)
+        self.propose('session-a', 'sub/other.txt', 'zero\none\nTWO\n')
+        text = client.call('prompt', session='session-a')['text']
+        self.assertNotIn(note, text)
+        self.assertIn('CLI.', text)
+
     def test_comments_follow_their_lines(self):
         path = self.two_hunks()
         client = ServeClient(self)

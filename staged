@@ -4247,6 +4247,16 @@ def extract_lines_text(session, rel_path, start_line, end_line=None, side='stage
     return '\n'.join(lines[start_line - 1:end_line])
 
 
+def is_unstaged_file(session, rel_path):
+    """Whether `rel_path` is a workspace file the session does not propose to change."""
+    if rel_path in session.paths(fresh=True):
+        return False
+    try:
+        return safe_path(session.workspace, rel_path).is_file()
+    except StagedError:
+        return False
+
+
 def add_feedback_comment(
     session,
     file_path,
@@ -4441,6 +4451,9 @@ def format_feedback_prompt(session, only_open=True, file_filter=None, comment_id
     for rel in sorted(by_file):
         lines.append('')
         lines.append('## `{}`'.format(rel))
+        if is_unstaged_file(session, rel):
+            lines.append('')
+            lines.append('Not staged in this session yet. To change it, stage a copy first.')
         for item in sorted(by_file[rel], key=lambda x: (x['start_line'], x['end_line'], x['id'])):
             rng = format_line_range(item['start_line'], item['end_line'])
             lines.append('')
@@ -4574,7 +4587,9 @@ def handle_feedback(ctx, session, args, clipboard_runner=None):
         comment_text = comment_text_arg()
         target_file = args.file
         available = session.paths(fresh=True)
-        if target_file not in available and available:
+        on_workspace = getattr(args, 'side', None) == 'workspace'
+        if target_file not in available and available and not (
+                on_workspace and is_unstaged_file(session, target_file)):
             target_file = match_file(target_file, available)
         item = add_feedback_comment(
             session,
@@ -9862,12 +9877,16 @@ class EditorServer:
         return {'session': session.id, 'done_at': session.done_at}
 
     def comment_add(self, params):
+        """Comment on either side of a proposed file, or on the workspace side of any other file."""
         _, session = self.load(params)
-        rel = self.proposed(session, params)
+        side = self.param(params, 'side', str, 'staged')
+        rel = self.param(params, 'file', str, required=True)
+        if side != 'workspace' or not is_unstaged_file(session, rel):
+            rel = self.proposed(session, params)
         return add_feedback_comment(
             session, rel, self.param(params, 'comment', str, required=True),
             start_line=self.param(params, 'start_line', int, required=True), end_line=self.param(params, 'end_line', int),
-            side=self.param(params, 'side', str, 'staged'), snippet_focus=self.param(params, 'select', str))
+            side=side, snippet_focus=self.param(params, 'select', str))
 
     def comment_edit(self, params):
         _, session = self.load(params)

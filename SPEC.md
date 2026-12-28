@@ -383,7 +383,7 @@ If a query matches multiple files at any step, resolution halts and outputs all 
 - **Lines** are `[side, line]` pairs, spliced as the TUI's side-by-side selection is (see TUI Line Apply and Pull). Lines outside every hunk are ignored; the result's `lines` counts the ones that moved.
 - **Hunks and lines** need the `version` from the `diff` they were read from. If either side has changed since, the request is refused and changes nothing. `partial` is false for binary files, renames and deletions, which apply only as whole files.
 - **Moves** need two sessions that are both reversed or both not. The target keeps its own changes to the file; when they touch the same lines, or either session renames, adds or removes the file, the move is refused and changes nothing. A whole file takes its summary, comments and merge baseline along. A new session copies `reverse`, `since`, `base` and the intent's references. A move has no `undo`: move the change back.
-- **Comments** carry `current_start` and `current_end`, where their quoted lines are now, and `outdated` when those lines are gone. `feedback.json` keeps the lines they were written on.
+- **Comments** can be on either side of a proposed file, or on the `workspace` side of any other file in the workspace. They carry `current_start` and `current_end`, where their quoted lines are now, and `outdated` when those lines are gone. `feedback.json` keeps the lines they were written on.
 - **Changes**: the server sends a `changed` notification, with `what` (`sessions`, `session`) and `session`, within about a second of a change on disk to what it last reported. The client then asks again.
 
 ### Clean Guarantees
