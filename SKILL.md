@@ -31,13 +31,18 @@ Keep subsequent commands in the same shell. For an agent harness that starts a f
 
 Right after creating a new session, record why it exists, once. Summaries say what the proposal does now; the intent says what was asked for, so the user can later remember what the session was for.
 
-1. Write the request in the user's own words where possible, condensed only enough to stand alone (one to three sentences). Do not describe your planned implementation.
+1. Write the request in the user's own words where possible, condensed only enough to stand alone (one to three sentences). Do not describe your planned implementation. When the request has several points, such as review comments, write one line that says what they are, then a Markdown list with one point per line. Do not run them together in a sentence with semicolons. Put code and file names in backticks.
 2. Find the larger piece of work it belongs to. If the request or conversation names a PR/MR, issue, ticket or feature, add each one with `--ref` (a URL when you have one). Otherwise check cheaply: the current branch name and, when the CLI is available and authenticated, `gh pr view --json url,title` or `glab mr view`. Add a reference only when it clearly matches the request.
 3. If it is still unclear what feature or change prompted the request (for example a bare "fix this" on a branch with no PR), ask the user whether this belongs to a particular feature, PR/MR or ticket before recording it. Do not invent one. If the user says there is none, record the request alone.
 
 ```bash
 staged init <conversation-id> --json --intent 'Make the parser tolerate empty input; reviewer asked on the PR.' --ref https://github.com/acme/app/pull/42
 staged intent -m '<original request>' --ref <PR/MR/issue URL or ticket>   # Same thing for an existing session
+staged intent --stdin <<'EOF'                                             # Several points: a list
+Review comments on `parser.py`:
+- why empty input raises instead of returning an empty list (L40)
+- why the tokenizer runs twice (L88)
+EOF
 staged intent --ref <another reference>                                   # Add a reference later
 staged --intent                                                           # Read it back (--json for structured output)
 ```
