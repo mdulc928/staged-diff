@@ -813,7 +813,7 @@ staged apply --all                        # Later: bring the changes back
 ### Conflict Safety & Automatic 3-Way Merge
 
 - **Base Snapshots**: The first time an existing workspace file is touched by a staging command (`write`, `create`, `copy`, `rename`, `delete --workspace`), `staged` records a base snapshot in `<session>/.base/` and `<session>/.base.json`. A session pinned with [`staged use --base <ref>`](#session-base---base) records the file's contents at `<ref>` instead.
-- **Automatic 3-Way Merge**: If you edit a workspace file concurrently after staging begins, `staged apply` detects the drift. If the changes do not overlap with the staged proposal, it automatically performs a clean 3-way merge (`[MERGED]`) using `git merge-file -p` (or pure-Python `difflib.SequenceMatcher` fallback).
+- **Automatic 3-Way Merge**: If you edit a workspace file concurrently after staging begins, `staged apply` detects the drift. If the changes do not overlap with the staged proposal, it automatically performs a clean 3-way merge (`[MERGED]`) using `git merge-file -p` (or pure-Python `difflib.SequenceMatcher` fallback). The merged file keeps the workspace file's line endings, so an LF proposal for a CRLF file merges normally.
 - **Conflict Preflight Guard**: If changes overlap and conflict, `staged apply` halts during preflight before mutating any workspace files, warning you of the conflict. Pass `--force` to overwrite or `--no-merge` to disable automatic merging.
 
 ---

@@ -1495,25 +1495,41 @@ def three_way_merge_difflib(ours_text, base_text, theirs_text):
     return ''.join(out), True
 
 
+def line_ending(data):
+    """The line ending `data` uses throughout, or None when it has none or mixes them."""
+    crlf = data.count(b'\r\n')
+    lf = data.count(b'\n') - crlf
+    if bool(crlf) == bool(lf):
+        return None
+    return b'\r\n' if crlf else b'\n'
+
+
 def three_way_merge(ours_path, base_path, theirs_path, prefer_pure_python=False):
     """Attempt a clean 3-way merge of ours_path, base_path, theirs_path.
 
     First tries `git merge-file -p` if git is on PATH (unless prefer_pure_python=True),
-    and falls back to `three_way_merge_difflib`.
+    and falls back to `three_way_merge_difflib`. The result keeps the line ending of ours_path, so
+    an LF proposal for a CRLF file differs only in the lines it changes.
     Returns (merged_bytes, True) on clean merge, or (None, False) on conflict / non-UTF8.
     """
     for p in (ours_path, base_path, theirs_path):
         if not is_utf8_text_file(p):
             return None, False
 
+    ours, base, theirs = (Path(p).read_bytes() for p in (ours_path, base_path, theirs_path))
+    ending = line_ending(ours)
+    if ending:
+        base, theirs = (data.replace(b'\r\n', b'\n').replace(b'\n', ending) if line_ending(data) else data
+                        for data in (base, theirs))
+
     if not prefer_pure_python and shutil.which('git'):
         with tempfile.TemporaryDirectory(prefix='.staged-merge-') as tmpdir:
             tmp_ours = Path(tmpdir) / 'ours'
             tmp_base = Path(tmpdir) / 'base'
             tmp_theirs = Path(tmpdir) / 'theirs'
-            shutil.copy2(ours_path, tmp_ours)
-            shutil.copy2(base_path, tmp_base)
-            shutil.copy2(theirs_path, tmp_theirs)
+            tmp_ours.write_bytes(ours)
+            tmp_base.write_bytes(base)
+            tmp_theirs.write_bytes(theirs)
             try:
                 res = subprocess.run(
                     ['git', 'merge-file', '-p', str(tmp_ours), str(tmp_base), str(tmp_theirs)],
@@ -1526,10 +1542,8 @@ def three_way_merge(ours_path, base_path, theirs_path, prefer_pure_python=False)
             except OSError:
                 pass
 
-    ours_text = Path(ours_path).read_text(encoding='utf-8')
-    base_text = Path(base_path).read_text(encoding='utf-8')
-    theirs_text = Path(theirs_path).read_text(encoding='utf-8')
-    merged_text, ok = three_way_merge_difflib(ours_text, base_text, theirs_text)
+    # Decode the bytes: read_text would turn CRLF into LF.
+    merged_text, ok = three_way_merge_difflib(*(data.decode('utf-8') for data in (ours, base, theirs)))
     if not ok:
         return None, False
     return merged_text.encode('utf-8'), True

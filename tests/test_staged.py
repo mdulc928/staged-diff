@@ -2,6 +2,7 @@
 import atexit
 import importlib.machinery
 import importlib.util
+import itertools
 import json
 import marshal
 import os
@@ -2419,6 +2420,27 @@ source "$1"
         self.assertEqual((self.repo / 'multi.txt').read_text(), 'A\nb\nc\nd\nE\n')
         self.assertEqual((self.repo / 'sub/direct.txt').read_text(), 'P\nq\nR\n')
         self.assertEqual((self.repo / 'fresh.txt').read_text(), 'fresh\n')
+
+    def test_merge_keeps_the_line_endings_of_the_workspace(self):
+        merge = staged.three_way_merge
+        ours, base, theirs = (self.base / name for name in ('ours', 'base', 'theirs'))
+        crlf = lambda text: text.replace(b'\n', b'\r\n')
+        same = lambda text: text
+        old, workspace, proposal, merged = b'a\nb\nc\n', b'a\nb\nC\n', b'A\nb\nc\n', b'A\nb\nC\n'
+        for pure in (False, True):
+            for in_ours, in_base, in_theirs in itertools.product((same, crlf), repeat=3):
+                with self.subTest(pure=pure, crlf=[f is crlf for f in (in_ours, in_base, in_theirs)]):
+                    ours.write_bytes(in_ours(workspace))
+                    base.write_bytes(in_base(old))
+                    theirs.write_bytes(in_theirs(proposal))
+                    self.assertEqual(merge(ours, base, theirs, prefer_pure_python=pure), (in_ours(merged), True))
+                    theirs.write_bytes(in_theirs(b'a\nb\nX\n'))   # the same line, changed differently
+                    self.assertEqual(merge(ours, base, theirs, prefer_pure_python=pure), (None, False))
+            # Mixed endings have no single style to keep, so they are compared as they are.
+            ours.write_bytes(b'a\r\nb\nC\n')
+            base.write_bytes(b'a\r\nb\nc\n')
+            theirs.write_bytes(b'A\r\nb\nc\n')
+            self.assertEqual(merge(ours, base, theirs, prefer_pure_python=pure), (b'A\r\nb\nC\n', True))
 
     def test_reset_base_unpins_and_rebases_on_the_workspace(self):
         (self.repo / 'multi.txt').write_text('a\nb\nc\n')
