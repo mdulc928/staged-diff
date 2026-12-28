@@ -32,7 +32,7 @@ Let's get to it.
 
 ## In VS Code
 
-The [VS Code extension](editors/vscode/README.md) shows proposed hunks in your workspace files, with inline comments for the agent, a session switcher and buttons to apply, keep or undo.
+The [VS Code extension](https://github.com/mdulc928/melchi-shared-useful/tree/main/packages/staged-vscode) shows proposed hunks in your workspace files, with inline comments for the agent, a session switcher and buttons to apply, keep or undo.
 
 ## Install and Setup
 

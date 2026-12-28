@@ -377,6 +377,7 @@ If a query matches multiple files at any step, resolution halts and outputs all 
 | `comment.resolve` | `id`, `resolved` (default true) | Resolve or reopen one comment; without `id`, resolve all |
 | `prompt` | `id`, `file`, `resolved` | `text`, as `feedback --prompt` prints it; `id` selects one comment whatever its status |
 
+- **Protocol**: `protocol` goes up when a change to the server would break an existing client. Clients check it with `hello` first and refuse a number they do not know.
 - **Paths** are exact proposed paths. The server never matches partial names.
 - **Errors** use code 1 for a refusal, 2 for a question to put to the user and repeat with `yes`, and the JSON-RPC codes otherwise. Branch protection and merge conflicts are refusals; there is no `force`.
 - **Lines** are `[side, line]` pairs, spliced as the TUI's side-by-side selection is (see TUI Line Apply and Pull). Lines outside every hunk are ignored; the result's `lines` counts the ones that moved.

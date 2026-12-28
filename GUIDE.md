@@ -543,7 +543,7 @@ In the TUI the staged copy, which is the side before the intent, is on the left.
 staged init -r --since origin/main --intent 'Review PR 42'
 ```
 
-Review it whole, or split it by hand in the [VS Code extension](editors/vscode/README.md): **Review Workspace Changes…** creates the session, **Move to Another Session…** sorts files, hunks or selected lines into one session per intent, and **Check the Split** runs `staged compose`.
+Review it whole, or split it by hand in the [VS Code extension](https://github.com/mdulc928/melchi-shared-useful/tree/main/packages/staged-vscode): **Review Workspace Changes…** creates the session, **Move to Another Session…** sorts files, hunks or selected lines into one session per intent, and **Check the Split** runs `staged compose`.
 
 #### Checking the split (`staged compose`)
 
@@ -657,7 +657,7 @@ To take less than a hunk, select lines with `v` and press `a` (or `o` to pull). 
 
 ## Reviewing in VS Code
 
-The extension in [`editors/vscode`](editors/vscode/README.md) reviews sessions inside the editor: hunks marked in workspace files, a peek or a full diff for each, inline comments, a session switcher, checks in the Problems panel, apply, pull, undo and discard, and splitting a change you already have. It runs `staged serve` for the open folder and reloads when the session changes on disk. Comments are the same `feedback.json` that `staged tui` and `staged feedback` use.
+The [VS Code extension](https://github.com/mdulc928/melchi-shared-useful/tree/main/packages/staged-vscode) reviews sessions inside the editor: hunks marked in workspace files, a peek or a full diff for each, inline comments, a session switcher, checks in the Problems panel, apply, pull, undo and discard, and splitting a change you already have. It runs `staged serve` for the open folder and reloads when the session changes on disk. Comments are the same `feedback.json` that `staged tui` and `staged feedback` use.
 
 ---
 
