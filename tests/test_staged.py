@@ -5979,6 +5979,22 @@ class ServeTests(unittest.TestCase):
         self.init()
         self.assertIsNone(json.loads(self.run_cli('--sessions', '--json').stdout)[0]['done_at'])
 
+    def test_reports_what_imports_need(self):
+        (self.repo / 'node_modules/pkg').mkdir(parents=True)
+        (self.repo / 'web/node_modules').mkdir(parents=True)
+        (self.repo / 'web/tsconfig.json').write_text('{}\n')
+        client = ServeClient(self)
+        def missing():
+            return client.call('session', session='session-a')['sandbox_missing']
+        self.propose(rel='tool.py', text='import pkg\n')
+        self.assertEqual(missing(), [])  # only JavaScript and TypeScript use them
+        self.propose('session-a', 'web/src/App.tsx', 'export {};\n')
+        self.assertEqual(missing(), ['node_modules', 'web/node_modules', 'web/tsconfig.json'])
+        self.run_cli('sandbox', '--auto', '-s', 'session-a')
+        self.assertEqual(missing(), [])
+        self.assertEqual(sorted(f['path'] for f in client.call('session', session='session-a')['files']),
+                         ['tool.py', 'web/src/App.tsx'])
+
     def views(self, *args):
         return json.loads(self.run_cli('serve', '--view', '--json', *args).stdout)
 

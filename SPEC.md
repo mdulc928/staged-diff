@@ -365,7 +365,7 @@ If a query matches multiple files at any step, resolution halts and outputs all 
 | --- | --- | --- |
 | `hello` | | `protocol` (1), `workspace`, `staging_root` |
 | `sessions` | `all_repos` | `sessions` as in `--sessions --json` plus `open_comments`; `active`, the session the CLI would select, or null |
-| `session` | | The overview JSON plus each file's `original` path, `comments`, `directory`, and `undo` (`target`, `paths`) or null |
+| `session` | | The overview JSON plus each file's `original` path, `comments`, `directory`, `undo` (`target`, `paths`) or null, and `sandbox_missing`, the entries `sandbox --auto` would add for the staged JavaScript and TypeScript files |
 | `diff` | `file` | `hunks` (`index`, `workspace_start`, `workspace_lines`, `staged_start`, `staged_lines`; 1-based), `binary`, `partial`, `version` |
 | `apply` | `file`, `hunk` or `lines`, `version`, `yes` | Apply everything, one file, one hunk, or chosen lines |
 | `pull` | `file`, `hunk` or `lines`, `version` | Copy the workspace side of a file, hunk or chosen lines into staging |

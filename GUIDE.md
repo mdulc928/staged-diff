@@ -1115,7 +1115,7 @@ Every command accepts these, but a command's help lists only the ones that chang
 | Session lost between agent calls    | Use persistent shells or pass `STAGED_SHELL_ID` across agent subprocess calls.               |
 | File or session is ambiguous        | Provide exact relative path or full session ID.                                              |
 | Unknown session from `staged -R`    | Use the full session UUID (or ≥8 hex chars), not a local alias, when the session belongs to another workspace. |
-| `JSX.IntrinsicElements` or missing package types in editor | Run `staged sandbox --auto`, or add project-specific entries with `staged link --sandbox` / `staged write --sandbox`. |
+| `JSX.IntrinsicElements` or missing package types in editor | Run `staged sandbox --auto` (the VS Code extension offers this when you open such a file), or add project-specific entries with `staged link --sandbox` / `staged write --sandbox`. |
 | Editor launcher missing             | Ensure editor CLI is in `PATH`, switch with `staged use --tool`, or use `--tool cli`.        |
 | Agent denied write access           | Add printed staging root path to harness writable directory permissions.                     |
 | Protected or changed branch warning | Use `--force` for protected branches; use `-y` for drifted branches.                         |

@@ -4065,12 +4065,11 @@ def sandbox_tsconfig(session, rel, source):
     return (json.dumps(config, indent=2) + '\n').encode('utf-8')
 
 
-def auto_sandbox(session, clone=False):
-    """Link (or, with `clone`, copy-on-write clone) each workspace node_modules above a staged file,
-    and wrap the nearest tsconfig.json or jsconfig.json so unstaged relative imports resolve."""
+def sandbox_plan(session, files):
+    """What auto_sandbox adds for these staged files: the node_modules directories and the configs not there yet."""
     directories = set()
     nearest_configs = set()
-    for rel in session.files(fresh=True):
+    for rel in files:
         parents = list(Path(rel).parents)
         directories.update(parents)
         for parent in parents:
@@ -4078,18 +4077,29 @@ def auto_sandbox(session, clone=False):
             if name:
                 nearest_configs.add((parent / name).as_posix())
                 break
-    created = []
-    for parent in sorted(directories):
-        rel = (parent / 'node_modules').as_posix()
-        if (session.workspace / rel).is_dir() and not os.path.lexists(str(session.staging / rel)):
-            (add_sandbox_copy if clone else add_sandbox_link)(session, rel)
-            created.append(rel)
-    for rel in sorted(nearest_configs):
-        # A staged config is a proposal and already sits at the right place.
-        if not os.path.lexists(str(session.staging / rel)):
-            write_sandbox_file(session, rel, sandbox_tsconfig(session, rel, session.workspace / rel))
-            created.append(rel)
-    return created
+    modules = [rel for rel in ((parent / 'node_modules').as_posix() for parent in sorted(directories))
+               if (session.workspace / rel).is_dir() and not os.path.lexists(str(session.staging / rel))]
+    # A staged config is a proposal and already sits at the right place.
+    configs = [rel for rel in sorted(nearest_configs) if not os.path.lexists(str(session.staging / rel))]
+    return modules, configs
+
+
+def auto_sandbox(session, clone=False):
+    """Link (or, with `clone`, copy-on-write clone) each workspace node_modules above a staged file,
+    and wrap the nearest tsconfig.json or jsconfig.json so unstaged relative imports resolve."""
+    modules, configs = sandbox_plan(session, session.files(fresh=True))
+    for rel in modules:
+        (add_sandbox_copy if clone else add_sandbox_link)(session, rel)
+    for rel in configs:
+        write_sandbox_file(session, rel, sandbox_tsconfig(session, rel, session.workspace / rel))
+    return modules + configs
+
+
+def missing_sandbox(session):
+    """The entries without which an editor cannot resolve the imports of the staged JavaScript and TypeScript files."""
+    scripts = [rel for rel in session.files() if Path(rel).suffix in JS_TS_CHECK_EXTENSIONS | TS_EXTENSIONS]
+    modules, configs = sandbox_plan(session, scripts)
+    return modules + configs
 
 
 def handle_sandbox(session, args):
@@ -9850,7 +9860,8 @@ class EditorServer:
             meta = load_json(backups[-1] / 'backup.json')
             undo = {'target': meta.get('target', 'workspace'),
                     'paths': [entry['path'] for entry in meta.get('entries', [])]}
-        result.update(directory=str(session.directory), comments=located_feedback(session), undo=undo)
+        result.update(directory=str(session.directory), comments=located_feedback(session), undo=undo,
+                      sandbox_missing=missing_sandbox(session))
         return result
 
     def diff(self, params):
