@@ -7950,6 +7950,8 @@ def file_operation(session, args):
                 range_path(session, args.file, args.workspace)
                 if file_version(source) != before:
                     raise StagedError('Source changed while copying; retry the operation.')
+            else:
+                os.chmod(temporary, new_staged_mode(session, destination))
             unused_staged_path(session, destination)
             # Publish without replacing a concurrently created destination.
             os.link(temporary, target)
@@ -8049,6 +8051,13 @@ def read_file_range(session, args):
             copy_bytes(stream, sys.stdout.buffer, end - start)
 
 
+def new_staged_mode(session, rel):
+    """Permissions for a staged file made from nothing, which apply copies to the workspace: those of the file it
+    replaces, else what a new file gets. A temporary file starts as 0600."""
+    mode = file_mode(session.original(rel))
+    return git_checkout_mode('100644') if mode is None else mode
+
+
 def write_file_range(session, args):
     target = range_path(session, args.file, meta=args.meta, writable=True, sandbox=getattr(args, 'sandbox', False))
     if not args.meta and not getattr(args, 'sandbox', False) and args.file in session.deletions:
@@ -8071,6 +8080,8 @@ def write_file_range(session, args):
         if args.stdin and sys.stdin.isatty():
             raise StagedError('--stdin requires piped or redirected input; use --text for inline content.')
         mode = stat.S_IMODE(source.stat().st_mode) if source_version is not None else None
+        if mode is None and not args.meta and not getattr(args, 'sandbox', False):
+            mode = new_staged_mode(session, args.file)
         target.parent.mkdir(parents=True, exist_ok=True)
         descriptor, temporary = tempfile.mkstemp(prefix='.staged-write-', dir=str(target.parent))
         try:

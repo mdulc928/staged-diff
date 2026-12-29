@@ -211,6 +211,27 @@ class CLI(unittest.TestCase):
         self.assertEqual(copied.read_bytes(), source.read_bytes())
         self.assertFalse((self.repo / 'nested').exists())
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX permissions')
+    def test_new_staged_files_get_the_permissions_they_will_be_applied_with(self):
+        self.init()
+        for name, mode in (('run.sh', 0o755), ('private.txt', 0o600), ('moved.sh', 0o755)):
+            (self.repo / name).write_bytes(b'old\n')
+            (self.repo / name).chmod(mode)
+        mask = os.umask(0)
+        os.umask(mask)
+        self.file_api('write', '-f', 'run.sh', '--text', 'new\n')
+        self.file_api('create', '-f', 'private.txt', '--text', 'new\n')
+        self.file_api('write', '-f', 'written.txt', '--text', 'new\n')
+        self.file_api('create', '-f', 'nested/created.txt')
+        self.file_api('copy', '--workspace', '-f', 'moved.sh')
+        self.file_api('rename', '-f', 'moved.sh', '--to', 'renamed.sh')
+        self.file_api('write', '-f', 'renamed.sh', '--text', 'new\n')
+        self.run_cli('apply', '--all', '--yes')
+        modes = {name: (self.repo / name).stat().st_mode & 0o777
+                 for name in ('run.sh', 'private.txt', 'written.txt', 'nested/created.txt', 'renamed.sh')}
+        self.assertEqual(modes, {'run.sh': 0o755, 'private.txt': 0o600, 'written.txt': 0o666 & ~mask,
+                                 'nested/created.txt': 0o666 & ~mask, 'renamed.sh': 0o755})
+
     def test_intent_records_request_and_references(self):
         result = json.loads(self.run_cli('init', 'session-a', '--json', '--intent', 'Fix empty input.',
                                          '--ref', 'https://example.com/pr/42').stdout)
