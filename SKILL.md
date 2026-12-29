@@ -27,6 +27,14 @@ If your edits are based on a git revision other than the workspace as it is now 
 
 Keep subsequent commands in the same shell. For an agent harness that starts a fresh shell for each tool call, use the same `STAGED_SHELL_ID` environment value across calls, unique to this conversation. If that is unavailable, run `staged use --session <id>` at the start of each new shell before other staged commands. Explicit `STAGED_SESSION` or `--session` overrides the binding.
 
+## See what the user is looking at
+
+When the user points at something without naming it ("this hunk", "the session I have open"), and `staged serve --help` lists `--view`, run `staged serve --view --json` from the workspace. It only reads. Each entry in `views` is one editor window, the focused or last focused first, with its `session`, `file`, `side`, `start_line`, `end_line`, `path` and the open `comments` at those lines. Read the lines from `path`; with `unsaved`, the numbers may not match the file on disk.
+
+- When `views` is empty and `other_windows` is not 0, the user's window is on another workspace: add `--all-repos`.
+- When several windows could be meant, say which one you took.
+- A view is what the user is reading, not a request to change it, and it does not select the session for your commands. Pass `-s <id>` to work on that session.
+
 ## Record the original intent
 
 Right after creating a new session, record why it exists, once. Summaries say what the proposal does now; the intent says what was asked for, so the user can later remember what the session was for.

@@ -659,6 +659,19 @@ To take less than a hunk, select lines with `v` and press `a` (or `o` to pull). 
 
 The [VS Code extension](https://github.com/mdulc928/melchi-shared-useful/tree/main/packages/staged-vscode) reviews sessions inside the editor: hunks marked in workspace files, a peek or a full diff for each, inline comments, a session switcher, checks in the Problems panel, apply, pull, undo and discard, and splitting a change you already have. It runs `staged serve` for the open folder and reloads when the session changes on disk. Comments are the same `feedback.json` that `staged tui` and `staged feedback` use.
 
+### Letting the agent see what you are looking at
+
+The extension tells its `staged serve` which session, file, side and lines each window shows. An agent can ask for that, so "why is this here?" needs no path or session ID:
+
+```bash
+staged serve --view              # Windows on this workspace, the focused or last focused one first
+staged serve --view --json       # The same for an agent, with the file's path and the comments at the cursor
+staged serve --view -s 4f2a      # Only windows showing this session, in any workspace
+staged serve --view --all-repos  # Every open window
+```
+
+Each window reports its own view, so windows can show different sessions. This only reads: it starts no server and never moves what is on your screen. Positions are recorded, not file contents.
+
 ---
 
 ## Managing Feedback & AI Agent Handoff
@@ -1075,7 +1088,7 @@ Every command accepts these, but a command's help lists only the ones that chang
 | `reset-base`         | `[-s <id>]`, `[--json]`                                              | Remove the base pinned with `use --base`                          |
 | `diff`               | `-f <f>`, `--all`, `-a`, `-c`, `-ac`, `--between <a> <b>`, `[--left <side>]`, `[--json]` | Review or apply visual diffs in editor; `--left` picks the side shown first; `--json` with the overview, `-a` or `-c` |
 | `compose`            | `[prefix ...]`, `[--base <dir>\|--base-rev <rev>]`, `[--json]`       | Check that reversed sessions split one change cleanly             |
-| `serve`              | `[-s <id>]`, `[--root <p>]`                                          | Serve sessions, diffs and feedback to an editor extension over stdio |
+| `serve`              | `[-s <id>]`, `[--root <p>]`, `[--view [-R] [--json]]`                | Serve sessions, diffs and feedback to an editor extension over stdio; `--view` prints what the editor windows show |
 | `apply`              | `-f <f>`, `--all`, `[--force]`, `[-y]`, `[--json]`                   | Apply complete staged files to workspace                          |
 | `path`               | `-f <f>`, `[-w\|--meta\|--sandbox]`, `[-s <id>]`                      | Print the absolute path of the staged copy, workspace original, session file or sandbox entry |
 | `open`               | `-f <f>`, `[-w\|--meta\|--sandbox]`, `[-s <id>]`                      | Open the same files in your editor                                |

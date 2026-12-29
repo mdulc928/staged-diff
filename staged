@@ -54,6 +54,7 @@ def add_highlighting_path():
 
 add_highlighting_path()
 GLOBAL_STATE_FILE = CONFIG_DIR / 'state.json'
+VIEWS_DIR = CONFIG_DIR / 'views'  # what each editor window shows, one file per `staged serve`
 DEFAULT_PROTECTED_BRANCHES = []
 STATUS_COLORS = {'APPLIED': '32', 'MERGED': '1;32', 'UNDONE': '1;36', 'MODIFIED': '33', 'NEW FILE': '36',
                  'RENAMED': '35', 'RELOCATED': '35', 'DELETED': '31', 'MISSING': '1;31'}
@@ -8294,7 +8295,13 @@ MANUAL = {
               'more': ['Speaks JSON-RPC 2.0 on standard input and output, one JSON object per line, until standard '
                        'input closes. Editor extensions start it; it opens no network port. It sends a changed '
                        'notification when the session it last sent, or the list of sessions, changes on disk. '
-                       'See SPEC.md for the methods.'],
+                       'See SPEC.md for the methods.',
+                       'With --view it serves nothing. It prints what each editor window on this workspace shows '
+                       'now, the focused or last focused window first: the session, and the file, side and lines '
+                       'at the cursor. It only reads.'],
+              'examples': [('staged serve --view', 'what the user is looking at'),
+                           ('staged serve --view --json', None),
+                           ('staged serve --view -s 4f2a', 'only windows showing this session, in any workspace')],
               'see_also': ['tui', 'feedback']},
     'compose': {'name': 'check that reversed sessions split one change cleanly',
                 'more': ['Each reversed session (staged init --reverse) stages the workspace without one part of a '
@@ -8947,6 +8954,12 @@ def make_parser():
     p = command_parsers['done']
     p.add_argument('--reopen', action='store_true', help='open a session that was marked done')
     p.add_argument('--json', action='store_true', help='print the session and when it was marked done as JSON')
+    p = command_parsers['serve']
+    p.add_argument('--view', action='store_true',
+                   help='print what the editor windows on this workspace show, and exit; with -s, those showing that session')
+    p.add_argument('-R', '--all-repos', action='store_true', default=argparse.SUPPRESS,
+                   help='with --view, include windows on other workspaces')
+    p.add_argument('--json', action='store_true', help='with --view, print the windows as JSON')
     p = command_parsers['compose']
     p.add_argument('ids', nargs='*', metavar='id', help='session IDs or prefixes (default: every reversed session here)')
     group = p.add_mutually_exclusive_group()
@@ -9518,13 +9531,13 @@ def uninstall(ctx):
         path = CONFIG_DIR / name
         if path.is_file() or path.is_symlink():
             path.unlink()
-    bindings = CONFIG_DIR / 'shell_sessions'
-    if bindings.is_dir() and not bindings.is_symlink():
-        for path in bindings.glob('*.json'):
-            if path.is_file() or path.is_symlink():
-                path.unlink()
-        if not any(bindings.iterdir()):
-            bindings.rmdir()
+    for directory in (CONFIG_DIR / 'shell_sessions', VIEWS_DIR):
+        if directory.is_dir() and not directory.is_symlink():
+            for path in directory.glob('*.json'):
+                if path.is_file() or path.is_symlink():
+                    path.unlink()
+            if not any(directory.iterdir()):
+                directory.rmdir()
     if CONFIG_DIR.is_dir() and not CONFIG_DIR.is_symlink() and not any(CONFIG_DIR.iterdir()):
         CONFIG_DIR.rmdir()
     print('Uninstall complete. {} {} sessions.'.format('Deleted' if remove_sessions else 'Kept', len(sessions)))
@@ -9559,6 +9572,8 @@ def set_preferences(ctx):
 
 SERVE_PROTOCOL = 1
 SERVE_POLL_SECONDS = 1.0
+# A server touches its view file on every poll, so an older one belongs to an editor that is gone.
+VIEW_STALE_SECONDS = 10
 # Application error codes; the negative ones come from JSON-RPC.
 SERVE_ERROR = 1
 SERVE_CONFIRM = 2
@@ -9657,6 +9672,83 @@ def stat_key(path):
     return info.st_mtime_ns, info.st_size
 
 
+def view_details(view):
+    """What a view's session says about the file it shows: `path`, `status` and the open `comments` at its lines."""
+    rel, side = view['file'], view['side']
+    details = {'path': None, 'status': None, 'comments': []}
+    if not view['directory'] or rel is None:
+        return details
+    try:
+        session = Session(Path(view['directory']), require_workspace=False)
+        proposed = rel in session.paths(fresh=True)
+        if side == 'staged':
+            details['path'] = str(safe_path(session.staging, rel))
+        else:
+            details['path'] = str(session.original(rel) if proposed else safe_path(session.workspace, rel))
+        details['status'] = session.status(rel) if proposed else None
+        if view['start_line'] is not None:
+            details['comments'] = [
+                item['id'] for item in located_feedback(session)
+                if item['status'] == 'open' and (item['file'], item['side']) == (rel, side)
+                and item['current_start'] <= view['end_line'] and item['current_end'] >= view['start_line']]
+    except (StagedError, OSError):
+        pass  # The session changed or went away since the editor reported it.
+    return details
+
+
+def open_views():
+    """What every open editor window shows, the focused or last focused one first."""
+    views = []
+    for path in VIEWS_DIR.glob('*.json') if VIEWS_DIR.is_dir() else ():
+        try:
+            if time.time() - path.stat().st_mtime <= VIEW_STALE_SECONDS:
+                views.append(load_json(path))
+        except (StagedError, OSError):
+            continue  # Its window closed just now.
+    return sorted((view for view in views if view), key=lambda v: (v['focused'], v['focused_at'] or 0), reverse=True)
+
+
+def show_views(ctx, args):
+    """Print what the editor windows on this workspace show; with a session, the windows showing it anywhere."""
+    everything = open_views()
+    if args.session:
+        views = [view for view in everything if (view['session'] or '').startswith(args.session)]
+    else:
+        views = [view for view in everything if args.all_repos or view['workspace'] == str(ctx.workspace)]
+    others = len(everything) - len(views)
+    rows = []
+    for view in views:
+        row = dict(view, **view_details(view))
+        del row['directory']
+        rows.append(row)
+    if args.json:
+        print(json.dumps({'views': rows, 'other_windows': others}))
+        return
+    if not rows:
+        where = 'shows session ' + args.session if args.session else 'is open on {}'.format(ctx.workspace)
+        print('No editor window {}.{}'.format(where, ' Other windows: {}; list them with --all-repos.'.format(others)
+                                              if others else ''))
+        return
+    for index, row in enumerate(rows):
+        if index:
+            print()
+        print(heading_line(row['editor'] or 'Editor', row['workspace']))
+        pairs = [('Session', row['session'] or 'none')]
+        if row['file'] is not None:
+            place = '{} ({})'.format(row['file'], ', '.join(filter(None, (row['side'], row['status'] or 'not proposed'))))
+            pairs.append(('File', place))
+        if row['start_line'] is not None:
+            lines = str(row['start_line'])
+            if row['end_line'] != row['start_line']:
+                lines += '-{}'.format(row['end_line'])
+            pairs.append(('Lines', lines + (' (unsaved edits)' if row['unsaved'] else '')))
+        if row['comments']:
+            pairs.append(('Comments', ', '.join(row['comments'])))
+        pairs.append(('Focused', 'now' if row['focused'] else format_timestamp(row['focused_at']) or 'not yet'))
+        for line in label_lines(pairs, NESTED):
+            print(line)
+
+
 class EditorServer:
     """Answers one request at a time; a second thread polls for changes on disk and only ever notifies."""
 
@@ -9673,12 +9765,15 @@ class EditorServer:
         self.latest = self.context()  # settings of the last request, so polling needs no git process
         git_dir = git_output(self.latest.workspace, 'rev-parse', '--absolute-git-dir')
         self.head = Path(git_dir) / 'HEAD' if git_dir else None
+        self.view_path = VIEWS_DIR / (uuid.uuid4().hex + '.json')
+        self.viewed = {}  # the last view reported
         self.methods = {
             'hello': self.hello, 'sessions': self.sessions, 'session': self.session, 'diff': self.diff,
             'apply': self.apply, 'pull': self.pull, 'edit': self.edit, 'undo': self.undo, 'clean': self.clean,
             'done': self.done, 'move': self.move,
             'comment.add': self.comment_add, 'comment.edit': self.comment_edit,
             'comment.resolve': self.comment_resolve, 'comment.delete': self.comment_delete, 'prompt': self.prompt,
+            'view': self.view,
         }
 
     # Requests -------------------------------------------------------------
@@ -9918,6 +10013,33 @@ class EditorServer:
             session, only_open=not self.param(params, 'resolved', bool, False),
             file_filter=self.param(params, 'file', str), comment_id=self.param(params, 'id', str))}
 
+    def view(self, params):
+        """Record what the editor shows now, for `serve --view` to read from another process."""
+        side = self.param(params, 'side', str)
+        if side not in (None, 'staged', 'workspace'):
+            raise ServeParamError('Parameter side must be staged or workspace.')
+        key = self.param(params, 'session', str)
+        before = self.viewed
+        if key is None:
+            directory = None
+        elif key == before.get('session'):
+            directory = before['directory']  # Moving the cursor must not list every session again.
+        else:
+            directory = str(self.context().find_session(key).directory)
+        start = self.param(params, 'start_line', int)
+        focused = self.param(params, 'focused', bool, False)
+        view = {'workspace': str(self.latest.workspace), 'editor': self.param(params, 'editor', str),
+                'focused': focused,
+                # Losing the focus counts too: the user looked at this window until now.
+                'focused_at': time.time() if focused or before.get('focused') else before.get('focused_at'),
+                'page': self.param(params, 'page', str), 'session': key, 'directory': directory,
+                'file': self.param(params, 'file', str), 'side': side,
+                'start_line': start, 'end_line': self.param(params, 'end_line', int, start),
+                'unsaved': self.param(params, 'unsaved', bool, False)}
+        save_json(self.view_path, view)
+        self.viewed = view
+        return {}
+
     # Transport ------------------------------------------------------------
 
     def send(self, message):
@@ -9982,6 +10104,10 @@ class EditorServer:
 
     def watch(self):
         while not self.stopping.wait(SERVE_POLL_SECONDS):
+            try:
+                os.utime(self.view_path)
+            except OSError:
+                pass  # No view was reported yet.
             changed = self.changes()
             if changed:
                 try:
@@ -9999,6 +10125,11 @@ class EditorServer:
                         self.send(response)
         finally:
             self.stopping.set()
+            if self.viewed:
+                try:
+                    self.view_path.unlink()
+                except OSError:
+                    pass
 
 
 def serve(args):
@@ -10077,6 +10208,8 @@ def main(argv=None):
     if args.command == 'diff' and args.json and not (args.apply or args.clean) and (
             args.file is not None or args.all or args.between or args.compare_session or args.tui):
         commands['diff'].error('--json applies to the overview, --apply and --clean')
+    if args.command == 'serve' and not args.view and (args.json or args.all_repos):
+        commands['serve'].error('--json and --all-repos require --view')
     if args.command == 'install-launcher':
         install_launcher()
         return
@@ -10091,7 +10224,10 @@ def main(argv=None):
         uninstall(ctx)
         return
     if args.command == 'serve':
-        serve(args)
+        if args.view:
+            show_views(ctx, args)
+        else:
+            serve(args)
         return
     if args.complete_tools:
         print('\n'.join(sorted(ctx.registry)))

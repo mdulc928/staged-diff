@@ -46,6 +46,7 @@ All built-in adapters share a single staging root on disk.
 | Sessions            | `$XDG_DATA_HOME/staged`, otherwise `~/.local/share/staged`                    | `%LOCALAPPDATA%\staged`       |
 | Global State        | `$XDG_CONFIG_HOME/staged/state.json`, otherwise `~/.config/staged/state.json` | `%APPDATA%\staged\state.json` |
 | Shell State         | `shell_sessions/<id>.json` beside global state                                | Same layout                   |
+| Editor Views        | `views/<id>.json` beside global state, one per running `serve`                | Same layout                   |
 | TUI View            | `tui.json` beside global state                                                | Same layout                   |
 | Repository Settings | `<workspace>/.staged.json`                                                    | Same layout                   |
 
@@ -171,6 +172,7 @@ Global selection options (`-s`, `-t`, `--root`, `-v`, `-h`) are accepted before 
 | `init [id] [-r [--since <ref>]]` | Initialize       | Create or reuse session; bind to active shell; `-r`/`--reverse` marks it reversed (refused for a session with proposals); `--since` fills it with what changed since a git revision |
 | `compose [prefix ...]`   | Compose                  | Undo every reversed session's change at once; report `OVERLAP`, `TWICE`, and with `--base <dir>`/`--base-rev <rev>` also `MISMATCH` and `MISSING`; exit 1 on any |
 | `serve`                  | Editor Server            | Speak JSON-RPC 2.0 over stdio until standard input closes (see Editor Server) |
+| `serve --view [-R] [--json]` | Editor View          | Print what the editor windows show, without serving or changing anything (see Editor View) |
 | `diff -f <f>`            | File Diff                | Open visual diff in configured editor                                       |
 | `diff --all`             | Bulk Diff                | Open visual diff sequentially for all pending changes                       |
 | `diff -f <f> -a`         | File Apply               | Apply single file immediately instead of opening diff                       |
@@ -375,6 +377,7 @@ If a query matches multiple files at any step, resolution halts and outputs all 
 | `comment.add` | `file`, `start_line`, `end_line`, `side`, `select`, `comment` | The new comment |
 | `comment.edit`, `comment.delete` | `id`; `comment` to edit | The changed comments |
 | `comment.resolve` | `id`, `resolved` (default true) | Resolve or reopen one comment; without `id`, resolve all |
+| `view` | `editor`, `focused`, `page`, `file`, `side`, `start_line`, `end_line`, `unsaved`; `session` is optional | Report what the window shows now, for `serve --view`. Result: an empty object |
 | `prompt` | `id`, `file`, `resolved` | `text`, as `feedback --prompt` prints it; `id` selects one comment whatever its status |
 
 - **Protocol**: `protocol` goes up when a change to the server would break an existing client. Clients check it with `hello` first and refuse a number they do not know.
@@ -385,6 +388,17 @@ If a query matches multiple files at any step, resolution halts and outputs all 
 - **Moves** need two sessions that are both reversed or both not. The target keeps its own changes to the file; when they touch the same lines, or either session renames, adds or removes the file, the move is refused and changes nothing. A whole file takes its summary, comments and merge baseline along. A new session copies `reverse`, `since`, `base` and the intent's references. A move has no `undo`: move the change back.
 - **Comments** can be on either side of a proposed file, or on the `workspace` side of any other file in the workspace. They carry `current_start` and `current_end`, where their quoted lines are now, and `outdated` when those lines are gone. `feedback.json` keeps the lines they were written on.
 - **Changes**: the server sends a `changed` notification, with `what` (`sessions`, `session`) and `session`, within about a second of a change on disk to what it last reported. The client then asks again.
+
+### Editor View (`serve --view`)
+
+`staged serve --view` answers "what is the user looking at?" for an agent. It reads what each editor reported with `view`, starts no server and changes nothing.
+
+- **Windows**: every `serve` process keeps one record, so windows on different sessions or worktrees do not overwrite each other. The focused window comes first, then the last focused.
+- **Scope**: windows on the current workspace; `--all-repos` includes the others, and `-s` selects the windows showing one session in any workspace. `other_windows` counts the open ones left out.
+- **Fields** (`--json`, in `views`): `workspace`, `editor`, `focused`, `focused_at`, `page`, `session`, `file`, `side`, `start_line` and `end_line` (1-based, the selection or the cursor's line), `unsaved`. Read from the session when asked: `path`, the absolute path of that side; `status`, null for a file the session does not propose; `comments`, the IDs of open comments at those lines.
+- **Unsaved edits**: with `unsaved`, line numbers are those of the editor's text, which can differ from the file on disk.
+- **Lifetime**: `serve` removes its record when it exits and refreshes it on every poll. A record not refreshed for 10 seconds belongs to an editor that was killed and is ignored.
+- **Contents**: positions only. No file contents or selected text are recorded.
 
 ### Clean Guarantees
 

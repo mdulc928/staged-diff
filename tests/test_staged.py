@@ -5958,6 +5958,82 @@ class ServeTests(unittest.TestCase):
         self.init()
         self.assertIsNone(json.loads(self.run_cli('--sessions', '--json').stdout)[0]['done_at'])
 
+    def views(self, *args):
+        return json.loads(self.run_cli('serve', '--view', '--json', *args).stdout)
+
+    def test_view_reports_every_window(self):
+        path = self.two_hunks()
+        self.propose('session-b')
+        self.assertEqual(self.views(), {'views': [], 'other_windows': 0})
+        first, second = ServeClient(self), ServeClient(self)
+        self.assertEqual(self.views()['views'], [])  # serving is not yet showing anything
+        first.call('comment.add', session='session-a', file='existing.txt', start_line=5, end_line=6, comment='Why?')
+        first.call('view', session='session-a', editor='Cursor', page='session', file='existing.txt', side='staged',
+                   start_line=6, end_line=7, focused=True)
+        second.call('view', session='session-b', editor='Code', file='sub/other.txt', side='workspace', start_line=3,
+                    focused=True, unsaved=True)
+        first.call('view', session='session-a', editor='Cursor', page='session', file='existing.txt', side='staged',
+                   start_line=6, end_line=7)
+        code, cursor = self.views()['views']  # the focused window comes first
+        self.assertEqual((code['session'], code['focused'], code['status'], code['start_line'], code['end_line']),
+                         ('session-b', True, None, 3, 3))
+        self.assertEqual(code['path'], str(self.repo.resolve() / 'sub/other.txt'))
+        self.assertTrue(code['unsaved'])
+        self.assertEqual((cursor['session'], cursor['focused'], cursor['status'], cursor['comments']),
+                         ('session-a', False, 'MODIFIED', ['fb-1']))
+        self.assertEqual(cursor['path'], str(path.resolve()))
+        self.assertNotIn('directory', cursor)
+        second.call('view', session='session-b')
+        first.call('view', session='session-a', focused=True)
+        first.call('view', session='session-a')
+        self.assertEqual([v['session'] for v in self.views()['views']], ['session-a', 'session-b'])  # last focused
+        result = self.views('-s', 'session-b')
+        self.assertEqual(([v['session'] for v in result['views']], result['other_windows']), (['session-b'], 1))
+        text = self.run_cli('serve', '--view').stdout
+        self.assertRegex(text, r'Session: +session-a')
+        self.assertEqual(second.close(), 0)
+        self.assertEqual([v['session'] for v in self.views()['views']], ['session-a'])
+
+    def test_view_keeps_workspaces_apart(self):
+        self.propose()
+        client = ServeClient(self)
+        client.call('view', session='session-a', file='existing.txt', side='staged', start_line=1, focused=True)
+        elsewhere = self.repo.parent / 'elsewhere'
+        elsewhere.mkdir()
+        def views(*args):
+            return self.run_cli('serve', '--view', *args, cwd=elsewhere).stdout
+        self.assertEqual(json.loads(views('--json')), {'views': [], 'other_windows': 1})
+        self.assertIn('--all-repos', views())
+        self.assertEqual(json.loads(views('--json', '-R'))['views'][0]['status'], 'MODIFIED')
+        self.assertEqual(json.loads(views('--json', '-s', 'session-a'))['other_windows'], 0)
+
+    def test_view_forgets_an_editor_that_was_killed(self):
+        self.propose()
+        client = ServeClient(self)
+        client.call('view', session='session-a', focused=True)
+        record, = (self.config / 'views').glob('*.json')
+        old = time.time() - 2 * staged.VIEW_STALE_SECONDS
+        os.utime(str(record), (old, old))
+        time.sleep(1.5 * staged.SERVE_POLL_SECONDS)
+        self.assertEqual(len(self.views()['views']), 1)  # a running server keeps its view fresh
+        client.process.kill()
+        client.process.wait()
+        os.utime(str(record), (old, old))
+        self.assertEqual(self.views()['views'], [])
+
+    def test_view_survives_a_deleted_session_and_refuses_bad_params(self):
+        self.propose()
+        client = ServeClient(self)
+        self.assertEqual(client.request('view', session='nope')['error']['code'], staged.SERVE_ERROR)
+        self.assertEqual(client.request('view', side='left')['error']['code'], -32602)
+        client.call('view', page='sessions')
+        self.assertIsNone(self.views()['views'][0]['session'])
+        client.call('view', session='session-a', file='existing.txt', side='staged', start_line=1)
+        shutil.rmtree(str(self.root / 'session-a'))
+        view, = self.views()['views']
+        self.assertEqual((view['file'], view['path'], view['comments']), ('existing.txt', None, []))
+        self.assertIn('require --view', self.run_cli('serve', '--json', ok=False).stderr)
+
     def test_notifies_when_the_loaded_session_changes(self):
         path = self.propose()
         client = ServeClient(self)
