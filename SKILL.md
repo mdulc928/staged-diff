@@ -183,14 +183,14 @@ Review comments are in `staged feedback` (`--prompt` lists only the unresolved o
 
 1. Mark it `--addressing` when you start.
 2. Make the change.
-3. Add a new line to the comment with a short description of what was done. `--edit` replaces the whole text, so repeat the reviewer's words unchanged above your line.
+3. Add a new line to the comment with a short description of what was done. `--edit` replaces the whole text, so repeat the reviewer's words unchanged above your line. Keep it to one short, plain sentence: what you did, never why.
 4. Mark it `--resolve` only if all of it is handled. Otherwise leave it `addressing` and say in your line what is left.
 
 ```bash
 staged feedback --addressing fb-3
 staged feedback --edit fb-3 --stdin <<'EOF'
 Can we inline these helpers?
-Done: inlined both and removed the helpers.
+Done: inlined both helpers.
 EOF
 staged feedback --resolve fb-3
 ```

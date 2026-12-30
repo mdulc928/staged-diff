@@ -103,7 +103,7 @@ In the TUI the side before the intent is on the left by default.
 
 - **Swap the columns:** press `s`, or choose at start with `staged tui --left workspace` (or `--left staged`). `staged diff --left` does the same for editor and terminal diffs.
 - **Comments:** they target the workspace side by default, so their line numbers are the real line numbers of the checked-out change and can be posted to the PR/MR as they are. `staged feedback --prompt` collects them per session.
-- **Addressing comments:** when you change the code for one, mark it `staged feedback --addressing <id>`, then add a new line to it with a short description of what was done. `--edit` replaces the whole text, so repeat the reviewer's words above your line. Use `--resolve` only if all of it is handled.
+- **Addressing comments:** when you change the code for one, mark it `staged feedback --addressing <id>`, then add a new line to it with a short description of what was done. `--edit` replaces the whole text, so repeat the reviewer's words above your line. Keep it to one short, plain sentence: what you did, never why. Use `--resolve` only if all of it is handled.
 
 Two TUI actions change files. Both ask first and can be reversed with `staged undo`:
 
