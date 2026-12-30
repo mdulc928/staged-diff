@@ -177,6 +177,26 @@ Explain tests that could not run against the isolated staged files. Do not run f
 
 If the user requested review before apply and has not authorized applying, present the proposal and await their decision. Refinements stay in the same staging session.
 
+## Address review feedback
+
+Review comments are in `staged feedback` (`--prompt` lists only the unresolved ones). For each comment you work on:
+
+1. Mark it `--addressing` when you start.
+2. Make the change.
+3. Add a new line to the comment with a short description of what was done. `--edit` replaces the whole text, so repeat the reviewer's words unchanged above your line.
+4. Mark it `--resolve` only if all of it is handled. Otherwise leave it `addressing` and say in your line what is left.
+
+```bash
+staged feedback --addressing fb-3
+staged feedback --edit fb-3 --stdin <<'EOF'
+Can we inline these helpers?
+Done: inlined both and removed the helpers.
+EOF
+staged feedback --resolve fb-3
+```
+
+`outdated` means the quoted lines are gone, not that the comment was handled. Check the current code against what the reviewer asked for before resolving it.
+
 ## Apply when authorized
 
 Before every apply, inspect the current working tree, including Git-staged changes, unstaged edits, and untracked files (`git status --short`, `git diff`, and `git diff --cached` when Git is available). Read the current contents of each affected path and compare them with the proposal, including rename sources/destinations and deletion targets. Do not assume the workspace still matches the version used to prepare the proposal; `staged apply` copies complete files and does not merge concurrent edits.
