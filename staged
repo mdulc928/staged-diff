@@ -4140,7 +4140,7 @@ def handle_sandbox(session, args):
 FEEDBACK_FILENAME = 'feedback.json'
 FEEDBACK_VERSION = 1
 VALID_SIDES = ('staged', 'workspace')
-VALID_STATUSES = ('open', 'resolved')
+VALID_STATUSES = ('open', 'addressing', 'resolved')
 
 
 def feedback_path(session):
@@ -4319,6 +4319,26 @@ def add_feedback_comment(
     return new_item
 
 
+def is_unresolved(item):
+    """Whether a comment still needs work: open, or being addressed."""
+    return item['status'] != 'resolved'
+
+
+def set_feedback_status(session, comment_id, status):
+    """Set one comment's status. Returns it, or None when it already had that status."""
+    if status not in VALID_STATUSES:
+        raise StagedError('Invalid status {!r}; choose one of {}.'.format(status, ', '.join(VALID_STATUSES)))
+    data = load_feedback(session)
+    for item in data['comments']:
+        if item['id'] == comment_id:
+            if item['status'] == status:
+                return None
+            item['status'] = status
+            save_feedback(session, data)
+            return item
+    raise StagedError('Unknown feedback comment ID: {}'.format(comment_id))
+
+
 def resolve_feedback(session, comment_id=None, resolve_all=False, toggle=False):
     """Mark one or all feedback comments as resolved (or toggle status when toggle=True)."""
     data = load_feedback(session)
@@ -4386,24 +4406,29 @@ def format_line_range(start_line, end_line):
     return 'L{}'.format(start_line) if start_line == end_line else 'L{}-L{}'.format(start_line, end_line)
 
 
+def format_comment_lines(item):
+    """Where a located comment's lines are now, and where it was written if that differs."""
+    written = format_line_range(item['start_line'], item['end_line'])
+    if item['outdated']:
+        return '{}, outdated'.format(written)
+    now = format_line_range(item['current_start'], item['current_end'])
+    return now if now == written else '{}, was {}'.format(now, written)
+
+
 def format_feedback_human(session, file_filter=None, only_open=False):
     """Render human- and agent-readable review feedback grouped by file."""
-    data = load_feedback(session)
-    comments = data['comments']
+    comments = located_feedback(session)
     if file_filter is not None:
         comments = [c for c in comments if c['file'] == file_filter]
     if only_open:
-        comments = [c for c in comments if c['status'] == 'open']
+        comments = [c for c in comments if is_unresolved(c)]
     if not comments:
         return 'No review feedback comments{}.'.format(
             ' for {}'.format(file_filter) if file_filter else ' in session {}'.format(session.id)
         )
 
-    open_count = sum(1 for c in comments if c['status'] == 'open')
-    resolved_count = sum(1 for c in comments if c['status'] == 'resolved')
-    lines = [
-        'Session {} Feedback ({} open, {} resolved)'.format(session.id, open_count, resolved_count),
-    ]
+    counts = ', '.join('{} {}'.format(sum(c['status'] == status for c in comments), status) for status in VALID_STATUSES)
+    lines = ['Session {} Feedback ({})'.format(session.id, counts)]
     by_file = {}
     for c in comments:
         by_file.setdefault(c['file'], []).append(c)
@@ -4412,9 +4437,8 @@ def format_feedback_human(session, file_filter=None, only_open=False):
         lines.append('')
         lines.append('File: {}'.format(rel))
         for item in sorted(by_file[rel], key=lambda x: (x['start_line'], x['end_line'], x['id'])):
-            badge = '[OPEN]' if item['status'] == 'open' else '[RESOLVED]'
-            rng = format_line_range(item['start_line'], item['end_line'])
-            header = '  {} {} ({} {})'.format(item['id'], badge, item['side'], rng)
+            header = '  {} [{}] ({} {})'.format(
+                item['id'], item['status'].upper(), item['side'], format_comment_lines(item))
             if item.get('snippet_focus'):
                 header += ' focus: `{}`'.format(item['snippet_focus'])
             lines.append(header)
@@ -4427,9 +4451,8 @@ def format_feedback_human(session, file_filter=None, only_open=False):
 def format_feedback_prompt(session, only_open=True, file_filter=None, comment_id=None):
     """Generate a copy-pasteable Markdown prompt tailored for AI coding agents.
 
-    With `comment_id`, the prompt holds that one comment, open or resolved."""
-    data = load_feedback(session)
-    comments = data['comments']
+    With `comment_id`, the prompt holds that one comment, whatever its status."""
+    comments = located_feedback(session)
     if file_filter is not None:
         comments = [c for c in comments if c['file'] == file_filter]
     if comment_id is not None:
@@ -4437,7 +4460,7 @@ def format_feedback_prompt(session, only_open=True, file_filter=None, comment_id
         if not comments:
             raise StagedError('Unknown feedback comment ID: {}'.format(comment_id))
     elif only_open:
-        comments = [c for c in comments if c['status'] == 'open']
+        comments = [c for c in comments if is_unresolved(c)]
 
     lines = [
         '# Code Review Feedback for staged session `{}`'.format(session.id),
@@ -4466,11 +4489,12 @@ def format_feedback_prompt(session, only_open=True, file_filter=None, comment_id
             lines.append('')
             lines.append('Not staged in this session yet. To change it, stage a copy first.')
         for item in sorted(by_file[rel], key=lambda x: (x['start_line'], x['end_line'], x['id'])):
-            rng = format_line_range(item['start_line'], item['end_line'])
             lines.append('')
             lines.append('### `{}` — `{}` ({} side, status: `{}`)'.format(
-                item['id'], rng, item['side'], item['status']
+                item['id'], format_comment_lines(item), item['side'], item['status']
             ))
+            if item['outdated']:
+                lines.append('The quoted lines are no longer in the file. Check whether the comment still applies.')
             if item.get('snippet_focus'):
                 lines.append('- **Focused expression**: `{}`'.format(item['snippet_focus']))
             lines.append('```')
@@ -4481,10 +4505,9 @@ def format_feedback_prompt(session, only_open=True, file_filter=None, comment_id
     lines.extend([
         '',
         '---',
-        'After updating the staged files (`staged write -s {} -f <file> ...`), '
-        'mark addressed comments resolved with `staged feedback -s {} --resolve <id>`.'.format(
-            session.id, session.id
-        ),
+        'When you start on a comment, mark it with `staged feedback -s {0} --addressing <id>`. '
+        'After updating the staged files (`staged write -s {0} -f <file> ...`), '
+        'mark it resolved with `staged feedback -s {0} --resolve <id>` only if all of it is handled.'.format(session.id),
     ])
     return '\n'.join(lines)
 
@@ -4529,7 +4552,9 @@ def configure_feedback_parser(parser):
 
     parser.add_argument('--edit', metavar='ID', help='replace the text of a feedback comment ID (with -m or --stdin)')
 
+    parser.add_argument('--addressing', metavar='ID', help='mark a feedback comment ID as being addressed')
     parser.add_argument('--resolve', metavar='ID', help='mark a feedback comment ID as resolved')
+    parser.add_argument('--reopen', metavar='ID', help='mark a feedback comment ID as open again')
     parser.add_argument('--resolve-all', action='store_true', help='mark all feedback comments in this session as resolved')
     parser.add_argument('--delete', metavar='ID', help='delete a feedback comment ID')
     parser.add_argument('--clear', action='store_true', help='remove all feedback comments in this session')
@@ -4557,6 +4582,8 @@ def handle_feedback(ctx, session, args, clipboard_runner=None):
         or (not edit_id and (getattr(args, 'message', None) is not None or getattr(args, 'stdin', False)))
     )
     resolve_id = getattr(args, 'resolve', None)
+    addressing_id = getattr(args, 'addressing', None)
+    reopen_id = getattr(args, 'reopen', None)
     resolve_all = bool(getattr(args, 'resolve_all', False))
     delete_id = getattr(args, 'delete', None)
     clear_all = bool(getattr(args, 'clear', False))
@@ -4564,11 +4591,13 @@ def handle_feedback(ctx, session, args, clipboard_runner=None):
     actions = sum([
         1 if add_requested else 0,
         1 if edit_id else 0,
+        1 if addressing_id else 0,
         1 if (resolve_id or resolve_all) else 0,
+        1 if reopen_id else 0,
         1 if (delete_id or clear_all) else 0,
     ])
     if actions > 1:
-        raise StagedError('Choose only one feedback action (--add, --edit, --resolve/--resolve-all, or --delete/--clear).')
+        raise StagedError('Choose only one feedback action (--add, --edit, --addressing, --resolve/--resolve-all, --reopen, or --delete/--clear).')
 
     def comment_text_arg():
         text = getattr(args, 'message', None)
@@ -4620,6 +4649,15 @@ def handle_feedback(ctx, session, args, clipboard_runner=None):
             ))
         return item
 
+    if addressing_id or reopen_id:
+        comment_id, status = (addressing_id, 'addressing') if addressing_id else (reopen_id, 'open')
+        changed = set_feedback_status(session, comment_id, status)
+        if getattr(args, 'json', False):
+            print(json.dumps({'operation': 'status', 'id': comment_id, 'status': status, 'changed': changed is not None}))
+        else:
+            print('Feedback {} is {} {}.'.format(comment_id, 'now' if changed else 'already', status))
+        return changed
+
     if resolve_id or resolve_all:
         updated = resolve_feedback(session, comment_id=resolve_id, resolve_all=resolve_all)
         if getattr(args, 'json', False):
@@ -4644,14 +4682,13 @@ def handle_feedback(ctx, session, args, clipboard_runner=None):
             file_filter = match_file(file_filter, known_paths)
 
     if getattr(args, 'json', False):
-        data = load_feedback(session)
-        comments = data['comments']
+        comments = located_feedback(session)
         if file_filter is not None:
             comments = [c for c in comments if c['file'] == file_filter]
         payload = {
             'session': session.id,
             'workspace': str(session.workspace),
-            'version': data['version'],
+            'version': FEEDBACK_VERSION,
             'comments': comments,
         }
         print(json.dumps(payload))
@@ -5309,6 +5346,7 @@ TUI_KEYS = [
         ('w', 'Select a token or expression on the current line'),
         ('c  (Enter with a selection)', 'Comment on the selection (saved to feedback.json)'),
         ('e', 'Edit the comment at the cursor (←/→, Home/End move in the text; Ctrl-U clears it)'),
+        ('m', 'Mark the comment at the cursor as being addressed, or open again'),
         ('r', 'Resolve or reopen the comment at the cursor'),
         ('x', 'Delete the comment at the cursor (asks first)'),
         ('y', 'Copy open comments to the clipboard as an agent prompt'),
@@ -5343,7 +5381,7 @@ TUI_HINTS = {
              ('Tab', 'files'), ('q', 'quit')],
     'select': [('?', 'all keys'), ('j/k', 'extend'), ('c', 'comment'), ('a', 'apply lines'), ('o', 'pull lines'),
                ('z', 'fold'), ('v/Esc', 'clear'), ('q', 'quit')],
-    'comment': [('?', 'all keys'), ('e', 'edit comment'), ('r', 'resolve/reopen'), ('x', 'delete comment'),
+    'comment': [('?', 'all keys'), ('e', 'edit comment'), ('m', 'addressing'), ('r', 'resolve/reopen'), ('x', 'delete comment'),
                 ('j/k', 'line'), ('c', 'comment'), ('Tab', 'files'), ('q', 'quit')],
     'help': [('j/k', 'scroll'), ('Ctrl-d/u', 'page'), ('g/G', 'top/bottom'), ('i', 'info'), ('?/Esc', 'close')],
     'info': [('j/k', 'scroll'), ('Ctrl-d/u', 'page'), ('i/Esc', 'close')],
@@ -5588,7 +5626,9 @@ class TuiState:
         if edit is not None and self.settle_edit():
             self.set_status('Picked up your edit to the {} copy of {}. Undo with staged undo.'.format(
                 edit['side'], edit['rel']))
-        self.feedback_data = load_feedback(self.session)
+        # Comments show at the lines their quoted code is on now.
+        self.feedback_data = {'version': FEEDBACK_VERSION, 'comments': [
+            dict(c, start_line=c['current_start'], end_line=c['current_end']) for c in located_feedback(self.session)]}
         try:
             self.summaries_data = self.session.summaries()
         except StagedError:
@@ -5601,7 +5641,7 @@ class TuiState:
         paths = self.session.paths(fresh=True)
         comment_counts = {}
         for c in self.feedback_data['comments']:
-            if c['status'] == 'open':
+            if is_unresolved(c):
                 comment_counts[c['file']] = comment_counts.get(c['file'], 0) + 1
 
         entries = []
@@ -5646,7 +5686,7 @@ class TuiState:
         return entry['path'] if entry else None
 
     def open_comments_count(self):
-        return sum(1 for c in self.feedback_data['comments'] if c['status'] == 'open')
+        return sum(1 for c in self.feedback_data['comments'] if is_unresolved(c))
 
     def file_comments(self, rel_path=None):
         rel = rel_path or self.current_file
@@ -5961,7 +6001,7 @@ class TuiState:
         return result
 
     # Keys that work on diff lines; pressed while the diff is hidden, they bring it back first.
-    DIFF_ONLY_KEYS = frozenset(('n', 'p', 'v', ' ', 'w', 'c', 'e', 'r', 'x', 'u', 's', 'z', 'W'))
+    DIFF_ONLY_KEYS = frozenset(('n', 'p', 'v', ' ', 'w', 'c', 'e', 'm', 'r', 'x', 'u', 's', 'z', 'W'))
 
     def _dispatch_view_key(self, key):
         if self.panel is not None:
@@ -6297,6 +6337,17 @@ class TuiState:
         self.refresh_inventory()
         self.set_status('Marked {} as {}.'.format(target['id'], updated[0]['status'] if updated else target['status']))
         return 'toggle_resolve'
+
+    def _key_addressing(self, key):
+        target = self._comment_at_cursor()
+        if target is None:
+            self.set_status('No comment on this line.')
+            return 'noop'
+        status = 'open' if target['status'] == 'addressing' else 'addressing'
+        set_feedback_status(self.session, target['id'], status)
+        self.refresh_inventory()
+        self.set_status('Marked {} as {}.'.format(target['id'], status))
+        return 'toggle_addressing'
 
     def _key_edit_comment(self, key):
         target = self._comment_at_cursor()
@@ -6644,7 +6695,7 @@ class TuiState:
         'J': _key_file, 'K': _key_file, 'n': _key_hunk, 'p': _key_hunk,
         '[': _key_side, 'LEFT': _key_side, ']': _key_side, 'RIGHT': _key_side,
         'v': _key_visual, ' ': _key_visual, 'w': _key_token, 'c': _key_comment,
-        'e': _key_edit_comment, 'r': _key_resolve, 'x': _key_delete_comment, 'a': _key_apply, 'A': _key_apply, 'CTRL_A': _key_apply_all, 'U': _key_reset_base, 'E': _key_edit,
+        'e': _key_edit_comment, 'm': _key_addressing, 'r': _key_resolve, 'x': _key_delete_comment, 'a': _key_apply, 'A': _key_apply, 'CTRL_A': _key_apply_all, 'U': _key_reset_base, 'E': _key_edit,
         'o': _key_pull, 'O': _key_pull, 'y': _key_yank,
     }
 
@@ -6734,11 +6785,11 @@ class TuiState:
     @staticmethod
     def _comment_lines(comment, width):
         """An inline comment, word-wrapped to `width` with continuation lines indented under the text."""
-        badge = 'OPEN' if comment['status'] == 'open' else 'RESOLVED'
+        badge = comment['status'].upper() + (' OUTDATED' if comment['outdated'] else '')
         focus_part = ' (focus: `{}`)'.format(comment['snippet_focus']) if comment.get('snippet_focus') else ''
         head = '[{} {} {} {}]{}:'.format(comment['id'], badge, comment['side'],
                                          format_line_range(comment['start_line'], comment['end_line']), focus_part)
-        style = 'comment' if comment['status'] == 'open' else 'dim'
+        style = 'comment' if is_unresolved(comment) else 'dim'
         # 💬 takes two terminal cells but one character, so wrap one cell short to keep the right edge.
         wrap_w = max(12, width - 1)
         indent = '      '
@@ -6871,7 +6922,7 @@ class TuiState:
             wrapped('Staged:    {}'.format(safe_path(self.session.staging, entry['path'])), 'dim')
             comments = self.file_comments()
             wrapped('{} hunk(s), {} comment(s), {} open'.format(
-                len(self.hunks), len(comments), sum(1 for c in comments if c['status'] == 'open')), 'dim')
+                len(self.hunks), len(comments), sum(1 for c in comments if is_unresolved(c))), 'dim')
         lines.append(StyledLine().fit(width))
         lines.append(StyledLine(' Press i or Esc to return to the diff.', 'dim').fit(width))
         return self._scroll_panel(lines, width, height)
@@ -8253,12 +8304,16 @@ MANUAL = {
                      'protection and record a backup for staged undo. o / O pull the workspace side of a hunk '
                      'or file into the session instead, also undoable.']},
     'feedback': {'name': 'view, add, edit, resolve and export review comments for the agent',
-                 'more': ['With no action, prints every comment. The actions --add, --edit, --resolve, --resolve-all, '
-                          '--delete and --clear are exclusive. --prompt formats open comments as instructions '
-                          'for an agent; --copy puts that on the clipboard.'],
+                 'more': ['With no action, prints every comment. The actions --add, --edit, --addressing, --resolve, '
+                          '--resolve-all, --reopen, --delete and --clear are exclusive. --prompt formats unresolved '
+                          'comments as instructions for an agent; --copy puts that on the clipboard.',
+                          'A comment is open, addressing (being worked on, or only partly handled) or resolved. When '
+                          'its lines have moved, the list shows where they are now; outdated means the quoted lines '
+                          'are gone.'],
                  'examples': [('staged feedback --add -f src/app.py --start-line 10 --end-line 14 -m "Explain this branch."', None),
-                              ('staged feedback --prompt', 'open comments as an agent prompt'),
+                              ('staged feedback --prompt', 'unresolved comments as an agent prompt'),
                               ('staged feedback --edit fb-3 -m "Explain the early return too."', None),
+                              ('staged feedback --addressing fb-3', None),
                               ('staged feedback --resolve fb-3', None)],
                  'see_also': ['tui']},
     'apply': {'name': 'apply proposed files, renames and deletions to the workspace',
@@ -9050,7 +9105,9 @@ def completion_values(action, command):
     if action.choices:
         return [str(choice) for choice in action.choices]
     dynamic = {'remove_ref': lambda session: session.intent()['refs'],
-               'resolve': lambda session: [c['id'] for c in load_feedback(session)['comments'] if c['status'] == 'open'],
+               'addressing': lambda session: [c['id'] for c in load_feedback(session)['comments'] if c['status'] != 'addressing'],
+               'resolve': lambda session: [c['id'] for c in load_feedback(session)['comments'] if is_unresolved(c)],
+               'reopen': lambda session: [c['id'] for c in load_feedback(session)['comments'] if c['status'] != 'open'],
                'delete': lambda session: [c['id'] for c in load_feedback(session)['comments']],
                'edit': lambda session: [c['id'] for c in load_feedback(session)['comments']]}
     if action.dest in dynamic and (action.dest == 'remove_ref' or command.prog == 'staged feedback'):
@@ -9694,7 +9751,7 @@ def stat_key(path):
 
 
 def view_details(view):
-    """What a view's session says about the file it shows: `path`, `status` and the open `comments` at its lines."""
+    """What a view's session says about the file it shows: `path`, `status` and the unresolved `comments` at its lines."""
     rel, side = view['file'], view['side']
     details = {'path': None, 'status': None, 'comments': []}
     if not view['directory'] or rel is None:
@@ -9710,7 +9767,7 @@ def view_details(view):
         if view['start_line'] is not None:
             details['comments'] = [
                 item['id'] for item in located_feedback(session)
-                if item['status'] == 'open' and (item['file'], item['side']) == (rel, side)
+                if is_unresolved(item) and (item['file'], item['side']) == (rel, side)
                 and item['current_start'] <= view['end_line'] and item['current_end'] >= view['start_line']]
     except (StagedError, OSError):
         pass  # The session changed or went away since the editor reported it.
@@ -9793,7 +9850,7 @@ class EditorServer:
             'apply': self.apply, 'pull': self.pull, 'edit': self.edit, 'undo': self.undo, 'clean': self.clean,
             'done': self.done, 'move': self.move,
             'comment.add': self.comment_add, 'comment.edit': self.comment_edit,
-            'comment.resolve': self.comment_resolve, 'comment.delete': self.comment_delete, 'prompt': self.prompt,
+            'comment.resolve': self.comment_resolve, 'comment.status': self.comment_status, 'comment.delete': self.comment_delete, 'prompt': self.prompt,
             'view': self.view,
         }
 
@@ -9840,7 +9897,7 @@ class EditorServer:
         sessions = ctx.sessions(self.param(params, 'all_repos', bool, False))
         rows = session_rows(sessions)
         for row, session in zip(rows, sessions):
-            row['open_comments'] = sum(c['status'] == 'open' for c in load_feedback(session)['comments'])
+            row['open_comments'] = sum(is_unresolved(c) for c in load_feedback(session)['comments'])
         try:
             active = ctx.active(notify=False).id
         except StagedError:
@@ -10019,11 +10076,17 @@ class EditorServer:
             if not resolved:
                 raise ServeParamError('Reopening needs a comment id.')
             return {'comments': resolve_feedback(session, resolve_all=True)}
-        wanted = 'resolved' if resolved else 'open'
-        for item in load_feedback(session)['comments']:
-            if item['id'] == key and item['status'] == wanted:
-                return {'comments': []}
-        return {'comments': resolve_feedback(session, comment_id=key, toggle=True)}
+        changed = set_feedback_status(session, key, 'resolved' if resolved else 'open')
+        return {'comments': [changed] if changed else []}
+
+    def comment_status(self, params):
+        """Set one comment open, addressing or resolved."""
+        _, session = self.load(params)
+        status = self.param(params, 'status', str, required=True)
+        if status not in VALID_STATUSES:
+            raise ServeParamError('Parameter status must be one of {}.'.format(', '.join(VALID_STATUSES)))
+        changed = set_feedback_status(session, self.param(params, 'id', str, required=True), status)
+        return {'comments': [changed] if changed else []}
 
     def comment_delete(self, params):
         _, session = self.load(params)

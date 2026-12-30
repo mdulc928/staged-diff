@@ -283,7 +283,7 @@ Help follows the BSD manual layout of POSIX utilities such as `tr(1)`. Each page
 
 ### Completion
 
-Shell completions ask the CLI for candidates, so every public command and option completes. Options hidden from help do not complete. When the cursor is on an option's value, `--complete-options` returns values instead of flags: the option's choices (for example `--side`, `--shell`, `--branch-protection`), recorded references for `intent --remove-ref`, open comment IDs for `feedback --resolve`, and all comment IDs for `feedback --edit` and `feedback --delete`. Free-text values (`-m`, `--ref`) get no candidates. Sessions, tools and files keep their dedicated lookups.
+Shell completions ask the CLI for candidates, so every public command and option completes. Options hidden from help do not complete. When the cursor is on an option's value, `--complete-options` returns values instead of flags: the option's choices (for example `--side`, `--shell`, `--branch-protection`), recorded references for `intent --remove-ref`, the comment IDs not yet in that state for `feedback --addressing`, `--resolve` and `--reopen`, and all comment IDs for `feedback --edit` and `feedback --delete`. Free-text values (`-m`, `--ref`) get no candidates. Sessions, tools and files keep their dedicated lookups.
 
 ---
 
@@ -377,6 +377,7 @@ If a query matches multiple files at any step, resolution halts and outputs all 
 | `comment.add` | `file`, `start_line`, `end_line`, `side`, `select`, `comment` | The new comment |
 | `comment.edit`, `comment.delete` | `id`; `comment` to edit | The changed comments |
 | `comment.resolve` | `id`, `resolved` (default true) | Resolve or reopen one comment; without `id`, resolve all |
+| `comment.status` | `id`, `status` (`open`, `addressing` or `resolved`) | Set one comment's status; `comments` is empty if it already had it |
 | `view` | `editor`, `focused`, `page`, `file`, `side`, `start_line`, `end_line`, `unsaved`; `session` is optional | Report what the window shows now, for `serve --view`. Result: an empty object |
 | `prompt` | `id`, `file`, `resolved` | `text`, as `feedback --prompt` prints it; `id` selects one comment whatever its status |
 
@@ -386,7 +387,7 @@ If a query matches multiple files at any step, resolution halts and outputs all 
 - **Lines** are `[side, line]` pairs, spliced as the TUI's side-by-side selection is (see TUI Line Apply and Pull). Lines outside every hunk are ignored; the result's `lines` counts the ones that moved.
 - **Hunks and lines** need the `version` from the `diff` they were read from. If either side has changed since, the request is refused and changes nothing. `partial` is false for binary files, renames and deletions, which apply only as whole files.
 - **Moves** need two sessions that are both reversed or both not. The target keeps its own changes to the file; when they touch the same lines, or either session renames, adds or removes the file, the move is refused and changes nothing. A whole file takes its summary, comments and merge baseline along. A new session copies `reverse`, `since`, `base` and the intent's references. A move has no `undo`: move the change back.
-- **Comments** can be on either side of a proposed file, or on the `workspace` side of any other file in the workspace. They carry `current_start` and `current_end`, where their quoted lines are now, and `outdated` when those lines are gone. `feedback.json` keeps the lines they were written on.
+- **Comments** can be on either side of a proposed file, or on the `workspace` side of any other file in the workspace. They carry `current_start` and `current_end`, where their quoted lines are now, and `outdated` when those lines are gone. `feedback.json` keeps the lines they were written on. An `addressing` comment is unresolved: `open_comments` and `prompt` include it.
 - **Changes**: the server sends a `changed` notification, with `what` (`sessions`, `session`) and `session`, within about a second of a change on disk to what it last reported. The client then asks again.
 
 ### Editor View (`serve --view`)

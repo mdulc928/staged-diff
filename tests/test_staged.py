@@ -3446,6 +3446,45 @@ class TestTuiAndFeedback(unittest.TestCase):
     # ------------------------------------------------------------------
     # 2. `staged feedback` CLI Handler Tests
     # ------------------------------------------------------------------
+    def test_addressing_status_stays_unresolved(self):
+        for line in (2, 3):
+            staged.add_feedback_comment(self.session, 'src/example.py', 'Comment {}'.format(line), start_line=line)
+        parser = staged.configure_feedback_parser(argparse.ArgumentParser())
+
+        def run(*argv):
+            buf = io.StringIO()
+            with patch('sys.stdout', buf):
+                staged.handle_feedback(None, self.session, parser.parse_args(argv))
+            return buf.getvalue()
+
+        self.assertIn('fb-1 is now addressing', run('--addressing', 'fb-1'))
+        self.assertIn('fb-1 is already addressing', run('--addressing', 'fb-1'))
+        listing = run()
+        self.assertIn('(1 open, 1 addressing, 0 resolved)', listing)
+        self.assertIn('fb-1 [ADDRESSING]', listing)
+        self.assertIn('status: `addressing`', run('--prompt'))
+        run('--resolve', 'fb-1')
+        self.assertNotIn('Comment 2', run('--prompt'))
+        self.assertEqual(json.loads(run('--reopen', 'fb-1', '--json')),
+                         {'operation': 'status', 'id': 'fb-1', 'status': 'open', 'changed': True})
+        for argv in (('--addressing', 'fb-9'), ('--addressing', 'fb-1', '--resolve', 'fb-2')):
+            with self.assertRaises(staged.StagedError):
+                run(*argv)
+
+    def test_feedback_shows_where_moved_lines_are_now(self):
+        path = self.session.staging / 'src/example.py'
+        lines = path.read_text(encoding='utf-8').splitlines()
+        staged.add_feedback_comment(self.session, 'src/example.py', 'Moves', start_line=3, end_line=4)
+        path.write_text('\n'.join(['# one', '# two'] + lines) + '\n', encoding='utf-8')
+        self.session.paths(fresh=True)
+        self.assertIn('(staged L5-L6, was L3-L4)', staged.format_feedback_human(self.session))
+        self.assertIn('`L5-L6, was L3-L4`', staged.format_feedback_prompt(self.session))
+        self.assertEqual(staged.load_feedback(self.session)['comments'][0]['start_line'], 3)  # the file keeps the original
+
+        path.write_text('# rewritten\n', encoding='utf-8')
+        self.assertIn('(staged L3-L4, outdated)', staged.format_feedback_human(self.session))
+        self.assertIn('no longer in the file', staged.format_feedback_prompt(self.session))
+
     def test_cli_handle_feedback_actions_and_outputs(self):
         parser = staged.configure_feedback_parser(argparse.ArgumentParser())
 
@@ -3701,6 +3740,12 @@ class TestTuiAndFeedback(unittest.TestCase):
         self.assertIn('Split this up', '\n'.join(state.render_frame(width=120, height=28)))
 
         # Toggle resolve with `r`, then reopen with `r`, then delete with `x`
+        state.handle_key('m')
+        self.assertEqual(staged.load_feedback(self.session)['comments'][0]['status'], 'addressing')
+        self.assertIn('ADDRESSING staged', '\n'.join(state.render_frame(width=120, height=28)))
+        self.assertEqual(state.open_comments_count(), 1)
+        state.handle_key('m')
+        self.assertEqual(staged.load_feedback(self.session)['comments'][0]['status'], 'open')
         state.handle_key('r')
         self.assertEqual(state.open_comments_count(), 0)
         state.handle_key('r')
@@ -5897,6 +5942,22 @@ class ServeTests(unittest.TestCase):
         client.call('comment.delete', session='session-a', id='fb-2')
         self.assertEqual([(c['id'], c['status']) for c in client.call('session', session='session-a')['comments']],
                          [('fb-1', 'open')])
+
+    def test_comment_status(self):
+        self.two_hunks()
+        client = ServeClient(self)
+        client.call('comment.add', session='session-a', file='existing.txt', start_line=5, comment='Why five?')
+
+        def set_status(status):
+            return [c['status'] for c in client.call('comment.status', session='session-a', id='fb-1', status=status)['comments']]
+
+        self.assertEqual((set_status('addressing'), set_status('addressing')), (['addressing'], []))
+        self.assertEqual(client.call('sessions')['sessions'][0]['open_comments'], 1)
+        self.assertIn('Why five?', client.call('prompt', session='session-a')['text'])
+        # reopening a comment that is being addressed makes it open, not resolved
+        reopened = client.call('comment.resolve', session='session-a', id='fb-1', resolved=False)['comments']
+        self.assertEqual([c['status'] for c in reopened], ['open'])
+        self.assertEqual(client.request('comment.status', session='session-a', id='fb-1', status='done')['error']['code'], -32602)
 
     def test_comments_on_files_outside_the_session(self):
         self.two_hunks()

@@ -632,6 +632,7 @@ The TUI remembers your view between runs: the tree or status-grouped file list (
 | `w` | Select a token or expression on the line (`snippet_focus`) |
 | `c` | Comment on the selection; saved to `feedback.json`. Long comments wrap, both while typing and inline in the diff. While typing, `←`/`→` move the cursor, `Home`/`End` (or `Ctrl-A`/`Ctrl-E`) jump to the start or end, and `Backspace`/`Delete` remove the character before or under the cursor |
 | `e` | Edit the comment at the cursor: the input starts with its text, `Ctrl-U` clears it, `Enter` saves, `Esc` keeps the old text |
+| `m` | Mark the comment at the cursor as being addressed / open again |
 | `r` | Resolve / reopen the comment at the cursor |
 | `x` | Delete the comment at the cursor (asks first) |
 | `y` | Copy open comments to the clipboard as an agent prompt |
@@ -697,7 +698,9 @@ staged feedback --add -f src/app.py --start-line 10 --end-line 14 --select 'retu
 # Edit a comment's text (lines, side and status stay as they are)
 staged feedback --edit fb-1 -m 'Name the constant instead'
 
-# Resolve comments
+# Track progress: open, addressing, resolved
+staged feedback --addressing fb-1         # Being worked on, or only partly handled
+staged feedback --reopen fb-1             # Back to open
 staged feedback --resolve fb-1            # Mark comment fb-1 resolved
 staged feedback --resolve-all             # Mark all comments resolved
 
@@ -708,7 +711,9 @@ staged feedback --clear                   # Delete all comments
 
 With `--side workspace`, `-f` can also name a workspace file the session does not change, by its exact path. The prompt tells the agent that file is not staged yet.
 
-`feedback` uses action flags rather than subcommands: `--add`, `--edit`, `--resolve`, `--resolve-all`, `--delete` and `--clear` are exclusive, and with none of them it lists comments (`--prompt` and `--copy` format them for an agent). Line numbers are one-based like `read` and `write`, so 0 and negative values are rejected. Comment IDs complete after `--resolve` (open comments), `--edit` and `--delete` (all comments).
+Comments keep the lines they were written on. When the code has changed since, the list, the prompt and the TUI show where the quoted lines are now, or `outdated` when they are gone. An `addressing` comment still counts as open in totals and prompts.
+
+`feedback` uses action flags rather than subcommands: `--add`, `--edit`, `--addressing`, `--resolve`, `--resolve-all`, `--reopen`, `--delete` and `--clear` are exclusive, and with none of them it lists comments (`--prompt` and `--copy` format them for an agent). Line numbers are one-based like `read` and `write`, so 0 and negative values are rejected. Comment IDs complete after `--addressing`, `--resolve` and `--reopen` (comments not in that state yet), `--edit` and `--delete` (all comments).
 
 ---
 
